@@ -1,0 +1,144 @@
+<p align="center">
+  <img src="docs/assets/logo.svg" alt="pi-bridge" width="72" height="72">
+</p>
+
+<h3 align="center">pi-bridge</h3>
+
+<p align="center">
+  An OpenCode Server API compatible bridge — lets the <a href="https://github.com/anomalyco/opencode-rune">opencode-rune</a> desktop drive <a href="https://github.com/badlogic/pi-mono">pi</a> as its agent engine.<br>
+  Zero changes to the desktop; pi's full power: sessions, models, tools, extensions, MCP.
+</p>
+
+<p align="center">
+  <a href="README.md"><img src="https://img.shields.io/badge/lang-中文-242424?style=flat-square&labelColor=161616" alt="中文" height="20"></a>
+  <a href="README.en.md"><img src="https://img.shields.io/badge/lang-English-e9e9e9?style=flat-square&labelColor=161616" alt="English" height="20"></a>
+</p>
+
+<p align="center">
+  <img src="https://img.shields.io/badge/rust-1.99%2B-242424?style=flat-square&labelColor=161616" alt="Rust 1.99+" height="20">
+  <img src="https://img.shields.io/badge/license-MIT-242424?style=flat-square&labelColor=161616" alt="License: MIT" height="20">
+  <img src="https://img.shields.io/badge/engine-pi-242424?style=flat-square&labelColor=161616" alt="Engine: pi" height="20">
+  <img src="https://img.shields.io/badge/desktop-opencode--rune-242424?style=flat-square&labelColor=161616" alt="Desktop: opencode-rune" height="20">
+  <img src="https://img.shields.io/badge/contract%20tests-23%20passing-242424?style=flat-square&labelColor=161616" alt="Contract tests: 23 passing" height="20">
+</p>
+
+<p align="center">
+  <code>opencode-rune desktop ──(OpenCode Server API)──▶ pi-bridge ──(JSONL stdio)──▶ pi --mode rpc</code>
+</p>
+
+## Why
+
+[opencode-rune](https://github.com/anomalyco/opencode-rune) is a from-scratch Rust rewrite of OpenCode Desktop (native on Metal / DX12 / Vulkan / WebGPU, plus a browser build), but it only talks to an OpenCode Server. [pi](https://github.com/badlogic/pi-mono) is a powerful coding agent (extension system, skills, MCP, session trees) without a desktop GUI. pi-bridge translates between them:
+
+- **The desktop stays pristine upstream** (`git diff origin/dev` is always empty) — upstream updates are pure fast-forwards, zero conflicts
+- **All pi adaptation lives in the bridge** — a pi upgrade only touches the bridge's `pi_rpc` protocol layer
+- **Contract tests as the gate** — if upstream changes the API surface, the bridge's checks turn red immediately
+
+## Features
+
+| Feature | Description |
+| --- | --- |
+| **Chat loop** | Streaming (reasoning / text deltas), tool calls, model / agent switching, interrupt, error propagation |
+| **Session persistence** | Survives bridge restarts: registry + cold restore from pi session files, `switch_session` resumes context |
+| **Permission approval** | pi's file-write / command tool calls → desktop approval cards (once / always / reject), fail-safe on timeout |
+| **Interactive forms** | pi extension `ctx.ui.select / confirm / input / editor` → desktop question dock |
+| **Terminal panel** | persistent-pty: desktop terminal tabs → real shells hosted by the bridge (WebSocket streaming) |
+| **Image previews** | Images in pi tool results (screenshots, etc.) → desktop attachment previews |
+| **Command list** | pi's extension commands / prompt templates / skills → desktop `/` palette, slash commands run directly |
+| **compact / fork / revert** | Context compaction, session forking (with boundary truncation), two-phase revert (stage / commit) |
+| **Model catalog** | pi's configured providers / models (`get_available_models`) → desktop model picker |
+| **File browsing** | `/api/fs/{list,find,read}` with project-root confinement |
+| **Delete sync** | Deleted sessions leave the desktop list in real time (includes a patch for an upstream Rune cache gap) |
+
+## Quick start
+
+```sh
+# Build
+cargo build --release
+
+# Run (registers into OpenCode's service.json; the desktop discovers it automatically)
+./target/release/pi-bridge --project ~/your-repo
+
+# Or the dev script (cleanly restarts the bridge + the opencode-rune desktop)
+scripts/dev-restart.sh
+```
+
+On startup, stdout prints one `PI-BRIDGE-READY {"url":…,"password":…}` line; diagnostics go to stderr.
+
+### CLI options
+
+| Option | Description |
+| --- | --- |
+| `--port <N>` | Port to listen on (default OS-assigned, always 127.0.0.1) |
+| `--project <DIR>` | Project directory to expose (default: current directory) |
+| `--password <S>` | Fixed auth password (default: random per run) |
+| `--pi-bin <PATH>` | pi binary (default `$PI_BRIDGE_PI_BIN`, else `pi` on PATH) |
+| `--session-dir <DIR>` | Where pi session files live |
+| `--default-model <P/M>` | Model pinned first in the picker (default: follows pi's config) |
+| `--approval-extension <PATH>` | Permission approval extension (default `extension/pi-bridge-approval.js`) |
+| `--safe-tools <LIST>` | Tools that never need approval (default `read,grep,glob,ls,find,todo`) |
+| `--no-approval` | Disable the permission approval flow |
+| `--no-register` | Skip writing `service.json` (for manual Connect in the desktop) |
+
+## Architecture
+
+```
+┌─ opencode-rune desktop ──────┐      ┌─ pi-bridge ───────────────────┐      ┌─ pi child ────┐
+│  opencode-kit client          │      │  axum HTTP + SSE + WebSocket   │      │  --mode rpc    │
+│  (REST + SSE /api/event)     │─────▶│  ├─ protocol translation       │─────▶│  JSONL stdio   │
+│                              │◀─────│  ├─ session registry + persist │◀─────│  one per session│
+│  approval cards / forms /    │      │  ├─ permission approval        │      │  injected ext: │
+│  terminal / image previews   │      │  ├─ pty hosting (portable-pty) │      │  tool_call     │
+└──────────────────────────────┘      │  └─ pi_rpc layer (pi isolation)│      │  intercept →   │
+                                      └────────────────────────────────┘      │  approval      │
+                                                                               └────────────────┘
+```
+
+- **One pi child per session**: isolates abort / compact state; a crash never takes down other sessions. Idle children are reaped; transcripts persist in pi session files and resume losslessly.
+- **Permission approval**: the bridge injects [`extension/pi-bridge-approval.js`](extension/pi-bridge-approval.js) into every pi child, intercepting `tool_call` → the bridge holds the HTTP request → SSE `permission.asked` → desktop approval → allow / deny. Safe tools (read / grep / …) skip approval; channel failure or timeout (10 min) denies by default.
+
+## Key contracts
+
+The bridge's behavior is checked line-by-line against the opencode-kit client source; the contract tests ([`scripts/contract-check.py`](scripts/contract-check.py)) cover:
+
+| Contract | Client source |
+| --- | --- |
+| `Authorization: Basic base64("opencode:<pw>")` | `opencode-kit/src/client.rs` |
+| `/api/info`: `version` required, `paths.tmp`, `capabilities.persistentPty`, … | `servers/probe.rs ServerInfo::from_json` |
+| SSE: `data: {json}` lines, first record `server.connected`, 25s read idle limit (bridge heartbeats at 10s) | `client.rs events()` / `client/streams.rs` |
+| Unimplemented endpoints 404 / 405 / 501 = graceful degradation | `client/{automations,jobs,plugins}.rs` |
+| `service.json` registration + adoption probe (version / pid must match) | `local_service.rs` / `sidecar/service.rs` |
+| Message page `{"data":[...]}` envelope, model key `id` (not `modelID`) | `model/parse.rs` |
+| Session-level model / permission / form / inbox SSE event shapes | `model/transcript.rs` / `pending.rs` |
+
+## Upstream sync
+
+The opencode-rune directory stays identical to `origin/dev` (zero intrusion); syncing is a fast-forward:
+
+```sh
+cd opencode-rune && git fetch origin && git merge --ff-only origin/dev
+# Contract tests (red if upstream changed the API surface)
+python3 pi-bridge/scripts/contract-check.py --url <bridge-url> --password <password> --skip-sse
+```
+
+> **Known patch** (whitelist in [`docs/pi-adaptation-plan.md`](docs/pi-adaptation-plan.md) §4.3): upstream Rune's `projectSessionsQuery` cache is never invalidated by `session.deleted` (the official SolidJS app invalidates it; the Rune port missed it), so deleted session rows linger. A 16-line PI-PATCH fixes it; removable once upstream fixes it.
+
+## Development
+
+```sh
+cargo build && cargo clippy          # build + lint (zero-warning standard)
+scripts/contract-check.py --help     # contract tests
+scripts/dev-restart.sh               # cleanly restart the bridge + desktop
+```
+
+Full design and milestones: [`docs/pi-adaptation-plan.md`](docs/pi-adaptation-plan.md)
+
+## Status
+
+- ✅ M0 connection surface / M1 chat loop + persistence / M2 permissions + compact + fork + revert + fs + model catalog / M3 forms + pty + media + command list
+- ⏸ inbox / subagents: no direct pi equivalent; the bridge 404s and the desktop hides the UI gracefully
+- 23 contract tests passing, `clippy` clean
+
+## License
+
+[MIT](LICENSE)

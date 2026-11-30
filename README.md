@@ -1,34 +1,52 @@
-# pi-bridge
+<p align="center">
+  <img src="docs/assets/logo.svg" alt="pi-bridge" width="72" height="72">
+</p>
 
-**OpenCode Server API 兼容桥** —— 让 [opencode-rune](https://github.com/anomalyco/opencode-rune) 桌面端（及任何 OpenCode 客户端）以 [pi](https://github.com/badlogic/pi-mono) 为 agent 引擎。
+<h3 align="center">pi-bridge</h3>
 
-```
-opencode-rune 桌面/Web ──(OpenCode Server API: REST + SSE)──▶ pi-bridge ──(JSONL stdio)──▶ pi --mode rpc
-```
+<p align="center">
+  OpenCode Server API 兼容桥 —— 让 <a href="https://github.com/anomalyco/opencode-rune">opencode-rune</a> 桌面端以 <a href="https://github.com/badlogic/pi-mono">pi</a> 为 agent 引擎。<br>
+  桌面零改动，pi 全能力：会话、模型、工具、扩展、MCP，全部原生可用。
+</p>
 
-桌面端**零改动**：pi-bridge 实现了 OpenCode Server 的完整 API 面，对内驱动 `pi --mode rpc` 子进程。pi 的会话、模型、工具、扩展、MCP 全部原生可用。
+<p align="center">
+  <a href="README.md"><img src="https://img.shields.io/badge/lang-中文-e9e9e9?style=flat-square&labelColor=161616" alt="中文" height="20"></a>
+  <a href="README.en.md"><img src="https://img.shields.io/badge/lang-English-242424?style=flat-square&labelColor=161616" alt="English" height="20"></a>
+</p>
+
+<p align="center">
+  <img src="https://img.shields.io/badge/rust-1.99%2B-242424?style=flat-square&labelColor=161616" alt="Rust 1.99+" height="20">
+  <img src="https://img.shields.io/badge/license-MIT-242424?style=flat-square&labelColor=161616" alt="License: MIT" height="20">
+  <img src="https://img.shields.io/badge/engine-pi-242424?style=flat-square&labelColor=161616" alt="Engine: pi" height="20">
+  <img src="https://img.shields.io/badge/desktop-opencode--rune-242424?style=flat-square&labelColor=161616" alt="Desktop: opencode-rune" height="20">
+  <img src="https://img.shields.io/badge/contract%20tests-23%20passing-242424?style=flat-square&labelColor=161616" alt="Contract tests: 23 passing" height="20">
+</p>
+
+<p align="center">
+  <code>opencode-rune 桌面 ──(OpenCode Server API)──▶ pi-bridge ──(JSONL stdio)──▶ pi --mode rpc</code>
+</p>
 
 ## 为什么
 
-opencode-rune 是 OpenCode Desktop 的 Rust 重写（Metal/DX12/Vulkan/WebGPU 三端原生 + WebGPU 浏览器版），但它只连 OpenCode Server。pi 是另一个强大的编码 agent（扩展系统、技能、MCP、会话树），但没有桌面 GUI。pi-bridge 在两者之间做协议翻译：
+[opencode-rune](https://github.com/anomalyco/opencode-rune) 是 OpenCode Desktop 的 Rust 重写（Metal / DX12 / Vulkan / WebGPU 三端原生 + 浏览器版），但它只连 OpenCode Server。[pi](https://github.com/badlogic/pi-mono) 是另一个强大的编码 agent（扩展系统、技能、MCP、会话树），但没有桌面 GUI。pi-bridge 在两者之间做协议翻译：
 
-- **桌面端保持上游原样**（`git diff origin/dev` 恒为空）→ 上游更新纯 fast-forward，零冲突
-- **pi 适配全部在桥里** → pi 升级只改桥的 `pi_rpc` 协议层
-- **契约自测做门禁** → 上游改了 API 面，桥的红绿灯立刻知道
+- **桌面端保持上游原样**（`git diff origin/dev` 恒为空）—— 上游更新纯 fast-forward，零冲突
+- **pi 适配全部在桥里** —— pi 升级只改桥的 `pi_rpc` 协议层
+- **契约自测做门禁** —— 上游改了 API 面，桥的红绿灯立刻知道
 
 ## 功能
 
 | 功能 | 说明 |
-|---|---|
-| **聊天闭环** | 流式对话（reasoning/text 增量）、工具调用、模型/agent 切换、中断、错误传播 |
+| --- | --- |
+| **聊天闭环** | 流式对话（reasoning / text 增量）、工具调用、模型 / agent 切换、中断、错误传播 |
 | **会话持久化** | 桥重启不丢会话：注册表 + pi 会话文件冷恢复，`switch_session` 接续上下文 |
-| **权限审批** | pi 的写文件/命令等工具调用 → 桌面审批卡片（once/always/reject），fail-safe 超时拒绝 |
-| **交互表单** | pi 扩展的 `ctx.ui.select/confirm/input/editor` → 桌面问题 dock |
+| **权限审批** | pi 的写文件 / 命令等工具调用 → 桌面审批卡片（once / always / reject），超时 fail-safe 拒绝 |
+| **交互表单** | pi 扩展的 `ctx.ui.select / confirm / input / editor` → 桌面问题 dock |
 | **终端面板** | persistent-pty：桌面终端标签 → 桥托管的真实 shell（WebSocket 流式） |
 | **图片预览** | pi 工具结果里的图片（截图等）→ 桌面附件预览 |
-| **命令列表** | pi 的扩展命令/提示模板/技能 → 桌面 `/` 命令面板，斜杠命令直接执行 |
-| **compact / fork / revert** | 上下文压缩、会话分叉（含边界截断）、回滚（两段式 stage/commit） |
-| **模型目录** | pi 配置的供应商/模型（`get_available_models`）→ 桌面模型选择器 |
+| **命令列表** | pi 的扩展命令 / 提示模板 / 技能 → 桌面 `/` 命令面板，斜杠命令直接执行 |
+| **compact / fork / revert** | 上下文压缩、会话分叉（含边界截断）、回滚（两段式 stage / commit） |
+| **模型目录** | pi 配置的供应商 / 模型（`get_available_models`）→ 桌面模型选择器 |
 | **文件浏览** | `/api/fs/{list,find,read}`，项目根 confinement 防越界 |
 | **删除同步** | 删除会话实时从桌面列表移除（含上游 Rune 缓存缺陷的补丁） |
 
@@ -49,49 +67,48 @@ scripts/dev-restart.sh
 
 ### 命令行选项
 
-```
---port <N>              监听端口（默认 OS 分配，始终绑 127.0.0.1）
---project <DIR>         暴露的项目目录（默认当前目录）
---password <S>          固定认证密码（默认每次随机）
---pi-bin <PATH>         pi 二进制（默认 $PI_BRIDGE_PI_BIN，否则 PATH 上的 pi）
---session-dir <DIR>     pi 会话文件存储目录
---default-model <P/M>   钉在模型选择器首位的模型（默认跟随 pi 配置）
---approval-extension <PATH>  权限审批扩展（默认 extension/pi-bridge-approval.js）
---safe-tools <LIST>     免审批工具（默认 read,grep,glob,ls,find,todo）
---no-approval           关闭权限审批流
---no-register           不写 service.json（配合桌面 Connect 手动添加）
-```
+| 选项 | 说明 |
+| --- | --- |
+| `--port <N>` | 监听端口（默认 OS 分配，始终绑 127.0.0.1） |
+| `--project <DIR>` | 暴露的项目目录（默认当前目录） |
+| `--password <S>` | 固定认证密码（默认每次随机） |
+| `--pi-bin <PATH>` | pi 二进制（默认 `$PI_BRIDGE_PI_BIN`，否则 PATH 上的 `pi`） |
+| `--session-dir <DIR>` | pi 会话文件存储目录 |
+| `--default-model <P/M>` | 钉在模型选择器首位的模型（默认跟随 pi 配置） |
+| `--approval-extension <PATH>` | 权限审批扩展（默认 `extension/pi-bridge-approval.js`） |
+| `--safe-tools <LIST>` | 免审批工具（默认 `read,grep,glob,ls,find,todo`） |
+| `--no-approval` | 关闭权限审批流 |
+| `--no-register` | 不写 `service.json`（配合桌面 Connect 手动添加） |
 
 ## 架构
 
 ```
-┌─ opencode-rune 桌面 ─────────┐      ┌─ pi-bridge ──────────────────┐      ┌─ pi 子进程 ─┐
-│  opencode-kit 客户端          │      │  axum HTTP + SSE + WebSocket  │      │  --mode rpc  │
-│  (REST + SSE /api/event)     │─────▶│  ├─ 协议翻译（事件/消息/目录） │─────▶│  JSONL stdio │
-│                              │◀─────│  ├─ 会话注册表 + 持久化        │◀─────│  每会话一个  │
-│  审批卡片 / 问题 dock /       │      │  ├─ 权限审批（挂起-回复）      │      │  扩展注入:   │
-│  终端 / 图片预览              │      │  ├─ pty 管理（portable-pty）   │      │  tool_call   │
-└──────────────────────────────┘      │  └─ pi_rpc 协议层（隔离 pi 演进）│      │  拦截 → 审批 │
-                                      └───────────────────────────────┘      └──────────────┘
+┌─ opencode-rune 桌面 ─────────┐      ┌─ pi-bridge ───────────────────┐      ┌─ pi 子进程 ──┐
+│  opencode-kit 客户端          │      │  axum HTTP + SSE + WebSocket   │      │  --mode rpc   │
+│  (REST + SSE /api/event)     │─────▶│  ├─ 协议翻译（事件/消息/目录）  │─────▶│  JSONL stdio  │
+│                              │◀─────│  ├─ 会话注册表 + 持久化         │◀─────│  每会话一个   │
+│  审批卡片 / 问题 dock /       │      │  ├─ 权限审批（挂起-回复）       │      │  扩展注入:    │
+│  终端 / 图片预览              │      │  ├─ pty 管理（portable-pty）    │      │  tool_call    │
+└──────────────────────────────┘      │  └─ pi_rpc 协议层（隔离 pi 演进）│      │  拦截 → 审批  │
+                                      └────────────────────────────────┘      └───────────────┘
 ```
 
-**每会话一个 pi 子进程**：隔离 abort/compact 状态，崩溃不拖垮其他会话；空闲回收，transcript 持久化在 pi 会话文件，重开无损。
+- **每会话一个 pi 子进程**：隔离 abort / compact 状态，崩溃不拖垮其他会话；空闲回收，transcript 持久化在 pi 会话文件，重开无损。
+- **权限审批**：桥给每个 pi 子进程注入 [`extension/pi-bridge-approval.js`](extension/pi-bridge-approval.js)，拦截 `tool_call` → 桥挂起 HTTP 请求 → SSE `permission.asked` → 桌面审批 → 回复放行 / 拒绝。安全工具（read / grep 等）免审批；通道失败 / 超时（10 分钟）默认拒绝。
 
-**权限审批**：桥给每个 pi 子进程注入 `extension/pi-bridge-approval.js`，拦截 `tool_call` → 桥挂起 HTTP 请求 → SSE `permission.asked` → 桌面审批 → 回复放行/拒绝。安全工具（read/grep 等）免审批；通道失败/超时（10 分钟）默认拒绝。
+## 关键契约
 
-## 关键契约（对照 opencode-rune 源码）
-
-桥的行为逐条对照 opencode-kit 客户端源码，契约自测（`scripts/contract-check.py`）覆盖：
+桥的行为逐条对照 opencode-kit 客户端源码，契约自测（[`scripts/contract-check.py`](scripts/contract-check.py)）覆盖：
 
 | 契约 | 客户端出处 |
-|---|---|
+| --- | --- |
 | `Authorization: Basic base64("opencode:<pw>")` | `opencode-kit/src/client.rs` |
 | `/api/info`：`version` 必需，`paths.tmp`、`capabilities.persistentPty` 等 | `servers/probe.rs ServerInfo::from_json` |
 | SSE：`data: {json}` 行、首条 `server.connected`、25s 读空闲上限（桥 10s 心跳） | `client.rs events()` / `client/streams.rs` |
-| 未实现端点 404/405/501 = 优雅降级 | `client/{automations,jobs,plugins}.rs` |
-| `service.json` 注册格式 + 收编探测（version/pid 一致） | `local_service.rs` / `sidecar/service.rs` |
+| 未实现端点 404 / 405 / 501 = 优雅降级 | `client/{automations,jobs,plugins}.rs` |
+| `service.json` 注册格式 + 收编探测（version / pid 一致） | `local_service.rs` / `sidecar/service.rs` |
 | 消息页 `{"data":[...]}` 信封、模型键名 `id`（非 `modelID`） | `model/parse.rs` |
-| 会话级模型/权限/表单/inbox 的 SSE 事件形状 | `model/transcript.rs` / `pending.rs` |
+| 会话级模型 / 权限 / 表单 / inbox 的 SSE 事件形状 | `model/transcript.rs` / `pending.rs` |
 
 ## 上游同步
 
@@ -103,7 +120,7 @@ cd opencode-rune && git fetch origin && git merge --ff-only origin/dev
 python3 pi-bridge/scripts/contract-check.py --url <桥地址> --password <密码> --skip-sse
 ```
 
-**已知补丁**（`docs/pi-adaptation-plan.md` §4.3 白名单）：上游 Rune 的 `projectSessionsQuery` 缓存不被 `session.deleted` 失效（官方 SolidJS 版有失效逻辑，Rune 移植漏了），导致删除的会话行残留。16 行 PI-PATCH 修复，待上游修复后可移除。
+> **已知补丁**（[`docs/pi-adaptation-plan.md`](docs/pi-adaptation-plan.md) §4.3 白名单）：上游 Rune 的 `projectSessionsQuery` 缓存不被 `session.deleted` 失效（官方 SolidJS 版有失效逻辑，Rune 移植漏了），导致删除的会话行残留。16 行 PI-PATCH 修复，待上游修复后可移除。
 
 ## 开发
 
@@ -113,10 +130,14 @@ scripts/contract-check.py --help     # 契约自测
 scripts/dev-restart.sh               # 干净重启桥 + 桌面
 ```
 
-详细设计与里程碑：`docs/pi-adaptation-plan.md`
+详细设计与里程碑：[`docs/pi-adaptation-plan.md`](docs/pi-adaptation-plan.md)
 
 ## 状态
 
-- ✅ M0 连接面 / M1 聊天闭环+持久化 / M2 权限+compact+fork+revert+fs+模型目录 / M3 form+pty+media+命令列表
+- ✅ M0 连接面 / M1 聊天闭环 + 持久化 / M2 权限 + compact + fork + revert + fs + 模型目录 / M3 form + pty + media + 命令列表
 - ⏸ inbox / subagents：pi 无直接对应模型，桥 404 优雅降级（桌面对应 UI 自动隐藏）
-- 契约自测 23 项全绿，clippy 零警告
+- 契约自测 23 项全绿，`clippy` 零警告
+
+## License
+
+[MIT](LICENSE)
