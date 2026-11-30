@@ -279,7 +279,29 @@ pub async fn run_command(
     }
 }
 
-/// `GET /api/session/{id}/form`/// `GET /api/session/{id}/form` — open interactive forms (pi extension-UI dialogs).
+/// `PATCH /api/session/{id}` — `session.update`: the desktop's rename sends `{"title": …}`.
+/// Applies the title (and persists) and returns the updated SessionInfo.
+pub async fn update_session(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Json(body): Json<Value>,
+) -> Response {
+    let Some(session) = state.registry.session(&id) else {
+        return api_error(StatusCode::NOT_FOUND, "no such session");
+    };
+    if let Some(title) = body.get("title").and_then(|v| v.as_str())
+        && let Ok(mut meta) = session.meta.lock()
+    {
+        meta.title = title.to_owned();
+    }
+    state.registry.persist();
+    let Ok(meta) = session.meta.lock().map(|m| m.clone()) else {
+        return api_error(StatusCode::INTERNAL_SERVER_ERROR, "session meta poisoned");
+    };
+    (StatusCode::OK, Json(session_json(&state, &meta))).into_response()
+}
+
+/// `GET /api/session/{id}/form` — open interactive forms (pi extension-UI dialogs).
 pub async fn list_forms(State(state): State<Arc<AppState>>, Path(id): Path<String>) -> Response {
     (StatusCode::OK, Json(Value::Array(state.registry.forms.pending_for(&id)))).into_response()
 }

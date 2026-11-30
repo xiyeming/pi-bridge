@@ -40,7 +40,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/location/reload", post(location_reload))
         .route("/api/session", get(sessions::list_sessions).post(sessions::create_session))
         .route("/api/session/active", get(active_session))
-        .route("/api/session/{id}", get(sessions::get_session).delete(sessions::delete_session))
+        .route("/api/session/{id}", get(sessions::get_session).patch(sessions::update_session).delete(sessions::delete_session))
         .route("/api/session/{id}/message", get(sessions::session_messages))
         .route("/api/session/{id}/view", post(sessions::mark_viewed))
         .route("/api/session/{id}/permission", get(permissions::pending))
