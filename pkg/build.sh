@@ -1,0 +1,39 @@
+#!/bin/bash
+# 准备打包二进制并构建 Arch 包
+set -euo pipefail
+
+OPEN_PI="$(cd "$(dirname "$0")/.." && pwd)"
+PKG="$OPEN_PI/pkg"
+mkdir -p "$PKG/bin"
+
+echo "==> 1/4 pi-bridge release"
+cd "$OPEN_PI/pi-bridge"
+cargo build --release
+cp target/release/pi-bridge "$PKG/bin/"
+
+echo "==> 2/4 opencode-rune release-thin（若未构建则跳过，用 dev-fast）"
+cd "$OPEN_PI/opencode-rune"
+if [ -f target/release-thin/opencode-desktop ]; then
+    cp target/release-thin/opencode-desktop "$PKG/bin/"
+    echo "    使用 release-thin"
+elif [ -f target/dev-fast/opencode-desktop ]; then
+    cp target/dev-fast/opencode-desktop "$PKG/bin/"
+    echo "    使用 dev-fast（release-thin 未就绪）"
+else
+    echo "    错误：无可用二进制，先构建 opencode-rune" >&2
+    exit 1
+fi
+
+echo "==> 3/4 图标与许可"
+for size in 16 22 24 32 48 64 128 256; do
+    src="$OPEN_PI/opencode-rune/apps/desktop/assets/icon/linux/$size.png"
+    [ -f "$src" ] && cp "$src" "$PKG/bin/icon-$size.png"
+done
+cp "$OPEN_PI/pi-bridge/LICENSE" "$PKG/"
+
+echo "==> 4/4 makepkg"
+cd "$PKG"
+makepkg -f --noconfirm
+
+echo "==> 完成："
+ls -lh "$PKG"/*.pkg.tar.zst

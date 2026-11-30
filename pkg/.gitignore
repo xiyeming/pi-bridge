@@ -1,0 +1,5 @@
+# makepkg 构建产物
+bin/
+pkg/
+src/
+*.pkg.tar.zst

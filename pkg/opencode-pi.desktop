@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=OpenCode (pi)
+GenericName=AI Coding Agent Desktop
+Comment=opencode-rune desktop with pi as the agent engine (via pi-bridge)
+Exec=opencode-pi
+Icon=opencode-pi
+Terminal=false
+Categories=Development;IDE;
+Keywords=ai;agent;coding;pi;opencode;
+StartupNotify=true

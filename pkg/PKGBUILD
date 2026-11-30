@@ -1,0 +1,42 @@
+# Maintainer: xiyeming <xiyeming@users.noreply.github.com>
+pkgname=opencode-pi
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="opencode-rune 桌面 + pi-bridge：以 pi 为 agent 引擎的 AI 编码桌面（一键启动）"
+arch=('x86_64')
+url="https://github.com/xiyeming/pi-bridge"
+license=('MIT')
+depends=('glibc' 'gcc-libs' 'wayland' 'libxkbcommon' 'fontconfig')
+optdepends=(
+    'pi: agent 引擎（经 mise/npm 安装，非 pacman 包）：npm i -g @earendil-works/pi-coding-agent'
+)
+source=()
+sha256sums=()
+
+# 本包使用预构建的二进制（opencode-rune release-thin + pi-bridge release），
+# 不重复编译。二进制由 build.sh 准备到 pkg/bin/。
+
+package() {
+    local BINDIR="$startdir/bin"
+
+    # 二进制
+    install -Dm755 "$BINDIR/opencode-desktop" "$pkgdir/usr/bin/opencode-desktop"
+    install -Dm755 "$BINDIR/pi-bridge" "$pkgdir/usr/bin/pi-bridge"
+
+    # 启动器
+    install -Dm755 "$startdir/opencode-pi.sh" "$pkgdir/usr/bin/opencode-pi"
+
+    # 桌面入口
+    install -Dm644 "$startdir/opencode-pi.desktop" "$pkgdir/usr/share/applications/opencode-pi.desktop"
+
+    # 图标
+    for size in 16 22 24 32 48 64 128 256; do
+        if [ -f "$BINDIR/icon-$size.png" ]; then
+            install -Dm644 "$BINDIR/icon-$size.png" \
+                "$pkgdir/usr/share/icons/hicolor/${size}x${size}/apps/opencode-pi.png"
+        fi
+    done
+
+    # 许可
+    install -Dm644 "$startdir/LICENSE" "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}
