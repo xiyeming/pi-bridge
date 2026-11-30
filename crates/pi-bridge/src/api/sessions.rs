@@ -539,7 +539,7 @@ fn session_json(state: &AppState, meta: &SessionMeta) -> Value {
         "location": { "directory": meta.directory },
         "agent": meta.agent,
         "model": model,
-        "cost": 0.0,
+        "cost": session_cost(state, &meta.id),
         "revert": meta.revert_point.as_ref().map(|m| json!({ "messageID": m })).unwrap_or(Value::Null),
         "time": {
             "created": meta.created_ms,
@@ -547,6 +547,15 @@ fn session_json(state: &AppState, meta: &SessionMeta) -> Value {
             "idle": meta.created_ms,
         },
     })
+}
+
+/// The session's running cost total (from its accumulated step usages).
+fn session_cost(state: &AppState, id: &str) -> f64 {
+    state
+        .registry
+        .session(id)
+        .and_then(|s| s.cost.lock().ok().map(|c| *c))
+        .unwrap_or(0.0)
 }
 
 fn api_error(status: StatusCode, message: impl std::fmt::Display) -> Response {

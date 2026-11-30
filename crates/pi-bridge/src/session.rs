@@ -160,6 +160,9 @@ struct Runtime {
 
 pub struct Session {
     pub meta: Mutex<SessionMeta>,
+    /// Running total cost (USD), summed from step usages; reported as `SessionInfo.cost` and
+    /// pushed via `session.usage.updated`.
+    pub cost: Mutex<f64>,
     pub config: SessionConfig,
     /// Weak back-reference to the owning registry (patched once the session's Arc exists; a
     /// cold start needs it to wire its fresh child into the event loop).
@@ -200,6 +203,7 @@ impl Session {
     fn new(meta: SessionMeta, config: SessionConfig, pi: Option<PiRpc>, pi_session_path: Option<PathBuf>) -> Self {
         Session {
             meta: Mutex::new(meta),
+            cost: Mutex::new(0.0),
             config,
             config_slot: Mutex::new(std::sync::Weak::new()),
             runtime: Mutex::new(Runtime { pi, pi_session_path }),
@@ -950,6 +954,22 @@ impl Registry {
             data["error"] = serde_json::json!({ "message": error.clone().unwrap_or_default() });
         }
         self.publish(sid, ty, data);
+
+        // Accumulate the step's cost and push the session total (`session.usage.updated` —
+        // the desktop's context panel reads `SessionInfo.cost`, updated live by this event).
+        if let Some(step_cost) = usage.as_ref().and_then(|u| u.pointer("/cost/total")).and_then(|v| v.as_f64())
+            && step_cost > 0.0
+        {
+            let total = {
+                let Ok(mut cost) = session.cost.lock() else { return };
+                *cost += step_cost;
+                *cost
+            };
+            self.hub.publish(
+                "session.usage.updated",
+                serde_json::json!({ "sessionID": sid, "cost": total }),
+            );
+        }
     }
 
     fn on_agent_settled(self: &Arc<Self>, sid: &str, record: &serde_json::Value) {
@@ -1583,6 +1603,15 @@ impl Session {
         let _ = assistant_idx;
         if let Some((provider, id)) = model {
             self.set_model(&provider, &id);
+        }
+        // Restore the running cost total from the messages' costs.
+        let total: f64 = mirror
+            .messages
+            .iter()
+            .filter_map(|m| m.get("cost").and_then(|c| c.as_f64()))
+            .sum();
+        if let Ok(mut cost) = self.cost.lock() {
+            *cost = total;
         }
         !mirror.messages.is_empty()
     }
