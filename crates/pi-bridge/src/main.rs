@@ -13,9 +13,15 @@
 
 mod api;
 mod auth;
+mod catalog;
 mod discovery;
 mod hub;
+mod forms;
+mod permissions;
+mod pi_rpc;
 mod project;
+mod pty;
+mod session;
 mod state;
 
 use std::net::SocketAddr;
@@ -63,7 +69,30 @@ async fn run(cfg: BridgeConfig) -> ExitCode {
     let project = project::ProjectInfo::detect(&project_dir);
 
     let password = cfg.password.clone().unwrap_or_else(state::generate_password);
-    let state = std::sync::Arc::new(AppState::new(cfg.clone(), port, tmp_dir, project, password));
+    let pi_bin = cfg
+        .pi_bin
+        .clone()
+        .or_else(|| std::env::var("PI_BRIDGE_PI_BIN").ok())
+        .unwrap_or_else(|| "pi".to_string());
+    let session_dir = cfg.session_dir.clone().unwrap_or_else(state::default_session_dir);
+    if let Err(e) = std::fs::create_dir_all(&session_dir) {
+        eprintln!("pi-bridge: cannot create session dir {}: {e}", session_dir.display());
+        return ExitCode::from(1);
+    }
+    let default_model = cfg
+        .default_model
+        .clone()
+        .or_else(|| std::env::var("PI_BRIDGE_DEFAULT_MODEL").ok());
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let state = std::sync::Arc::new(AppState::new(cfg.clone(), port, tmp_dir, project, password, pi_bin.clone(), session_dir, shutdown_rx.clone()));
+    match catalog::Catalog::spawn(&pi_bin, &state.registry.cwd, &state.registry.session_dir, default_model) {
+        Ok(catalog) => {
+            let _ = state.registry.catalog.set(catalog);
+            eprintln!("pi-bridge: catalog child ready");
+        }
+        Err(e) => eprintln!("pi-bridge: catalog child unavailable ({e}); /api/model will be empty"),
+    }
+    eprintln!("pi-bridge: pi binary `{pi_bin}`, sessions in {}", state.registry.session_dir.display());
 
     // Registration (`service.json`), with backup/restore of an existing one. Refuse to
     // clobber the registration of a live server.
@@ -86,7 +115,7 @@ async fn run(cfg: BridgeConfig) -> ExitCode {
         tick.tick().await; // the immediate first tick is not a heartbeat
         loop {
             tick.tick().await;
-            heartbeat_state.hub.publish("server.heartbeat", serde_json::json!({}));
+            heartbeat_state.registry.hub.publish("server.heartbeat", serde_json::json!({}));
         }
     });
 
@@ -94,6 +123,7 @@ async fn run(cfg: BridgeConfig) -> ExitCode {
     eprintln!("pi-bridge v{} serving {} (project {})", state.version, state.base_url(), state.project.directory);
     if registration.is_some() {
         eprintln!("pi-bridge: registered at {}", discovery::registration_path_display(&state));
+        discovery::keep_registered(&state, shutdown_rx.clone());
     }
     println!(
         "PI-BRIDGE-READY {}",
@@ -105,8 +135,16 @@ async fn run(cfg: BridgeConfig) -> ExitCode {
         })
     );
 
-    let shutdown = shutdown_signal();
-    let serving = axum::serve(listener, app).with_graceful_shutdown(shutdown);
+    let serving = axum::serve(listener, app).with_graceful_shutdown({
+        let shutdown_tx = shutdown_tx.clone();
+        async move {
+            shutdown_signal().await;
+            // End every SSE stream first, or the graceful wait never finishes.
+            shutdown_tx.send(true).ok();
+            // Give the streams a moment to wind down before serve() reaps connections.
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        }
+    });
     let result = serving.await;
 
     if let Some(guard) = registration {

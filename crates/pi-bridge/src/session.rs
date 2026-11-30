@@ -1,0 +1,1648 @@
+//! The session runtime: one opencode session ↔ one `pi --mode rpc` child, with the
+//! pi→OpenCode event translation and a mirror store that answers `GET …/message` reads.
+//!
+//! Persistence: the registry maps every opencode session id to its pi session file and is
+//! written through to `<session_dir>/registry.json`. On restart the sessions come back "cold"
+//! (metadata + transcript rebuilt from the pi JSONL, no live child); the first prompt (or
+//! model switch / interrupt) spawns a child and `switch_session`s it onto the stored file, so
+//! pi continues with its full history.
+//!
+//! Translation contract (consumer: `crates/opencode-kit/src/model/transcript.rs` — every
+//! record's `data` must carry `sessionID`; assistant-scoped records carry `assistantMessageID`):
+//!
+//! | pi event                                          | OpenCode SSE record(s) |
+//! |---------------------------------------------------|------------------------|
+//! | `message_end` role=user                            | `session.user.message` {messageID, text, time.created} |
+//! | `message_start` role=assistant                     | `session.step.started` {assistantMessageID, model?} |
+//! | `message_update` text_delta{contentIndex,delta}    | (`session.text.started` on new block) + `session.text.delta` {ordinal, delta} |
+//! | `message_update` thinking_delta{contentIndex,…}    | `session.reasoning.*` (same shapes) |
+//! | `tool_execution_start`{toolCallId,toolName,args}   | `session.tool.called` {id, name, input} |
+//! | `tool_execution_update`{toolCallId,partialResult}  | `session.tool.progress` {id, metadata} |
+//! | `tool_execution_end`{toolCallId,result,isError}    | `session.tool.success`/`failed` {id, metadata, error?} |
+//! | `message_end` role=assistant                       | `session.text/reasoning.ended` per block {ordinal, text} |
+//! | `turn_end`                                         | `session.step.ended` {cost, tokens} (or `.failed` on stopReason error) |
+//! | `agent_settled`{aborted}                           | `session.execution.succeeded`/`interrupted` (+ top-level `id`, `data.eventID`) |
+//!
+//! pi messages have no ids, so the bridge mints `msg_<uuid>` ids (pi session entries do have
+//! ids — restored transcripts reuse them) and tracks the live assistant message plus a
+//! toolCallId→message map (tool executions land after the assistant message ends).
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use tokio::sync::mpsc;
+use uuid::Uuid;
+
+use crate::hub::Hub;
+use crate::pi_rpc::{PiEvent, PiRpc};
+
+/// `2026-11-30T05-34-28-507Z` 形状的本地时间戳（pi 会话文件命名同款）。
+fn chrono_like_timestamp() -> String {
+    // 无 chrono 依赖：从 epoch 毫秒推算 UTC 日历（days_from_civil 的逆）。
+    let ms = now_ms();
+    let secs = ms / 1000;
+    let millis = ms % 1000;
+    let days = secs.div_euclid(86_400);
+    let rem = secs.rem_euclid(86_400);
+    let (h, mi, sec) = (rem / 3600, (rem % 3600) / 60, rem % 60);
+    // civil_from_days
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+    format!("{year:04}-{m:02}-{d:02}T{h:02}-{mi:02}-{sec:02}-{millis:03}Z")
+}
+
+fn now_ms() -> i64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0)
+}
+
+/// pi session entries timestamp as an ISO-8601 string ("2026-11-30T05:34:28.507Z"); the
+/// desktop sorts transcript pages by `time.created`, so these must become real epoch millis
+/// (falling back to one shared `now_ms()` scrambled the order and left sessions showing
+/// "working" forever).
+fn iso_to_ms(value: &serde_json::Value) -> Option<i64> {
+    let text = value.as_str()?;
+    let digit = |from: usize, to: usize| text.get(from..to)?.parse::<i64>().ok();
+    let year = digit(0, 4)?;
+    let month = digit(5, 7)?;
+    let day = digit(8, 10)?;
+    let hour = text.get(11..13).and_then(|s| s.parse::<i64>().ok()).unwrap_or(0);
+    let minute = text.get(14..16).and_then(|s| s.parse::<i64>().ok()).unwrap_or(0);
+    let second = text.get(17..19).and_then(|s| s.parse::<i64>().ok()).unwrap_or(0);
+    let millis = text.get(20..23).and_then(|s| s.parse::<i64>().ok()).unwrap_or(0);
+    Some(days_from_civil(year, month, day) * 86_400_000 + hour * 3_600_000 + minute * 60_000 + second * 1_000 + millis)
+}
+
+/// Days since 1970-01-01 (Howard Hinnant's `days_from_civil`, no chrono dependency).
+fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let m_shift = if month > 2 { month - 3 } else { month + 9 };
+    let doy = (153 * m_shift + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+fn new_id(prefix: &str) -> String {
+    format!("{prefix}{}", Uuid::new_v4().simple())
+}
+
+/// pi usage (flat `cacheRead`/`cacheWrite`/`reasoning`) → the opencode Tokens shape the
+/// desktop parses (`opencode-kit/src/model/mod.rs Tokens::parse`: nested `cache.read`/
+/// `cache.write`, `reasoning`). Passing pi's raw object through made every cache field parse
+/// as 0 and cut the context figure to `input+output` alone.
+fn opencode_tokens(usage: &serde_json::Value) -> serde_json::Value {
+    let n = |key: &str| usage.get(key).and_then(|v| v.as_u64()).unwrap_or(0);
+    serde_json::json!({
+        "input": n("input"),
+        "output": n("output"),
+        "reasoning": n("reasoning"),
+        "cache": { "read": n("cacheRead"), "write": n("cacheWrite") },
+        "cost": usage.get("cost").cloned().unwrap_or(serde_json::Value::Null),
+    })
+}
+
+fn tokens_of(usage: Option<&serde_json::Value>) -> serde_json::Value {
+    usage.map(opencode_tokens).unwrap_or(serde_json::Value::Null)
+}
+
+/// What the desktop sees for one session (`SessionInfo::parse` shape).
+#[derive(Clone)]
+pub struct SessionMeta {
+    pub id: String,
+    pub title: String,
+    pub directory: String,
+    /// Carried for M2 restore; the API reads `state.project.id` directly today.
+    #[allow(dead_code)]
+    pub project_id: String,
+    pub agent: String,
+    pub created_ms: i64,
+    /// The session's last-used model (providerID, modelID): `GET /api/session/{id}` reports it
+    /// and the desktop restores the composer from it.
+    pub model: Option<(String, String)>,
+    /// Staged revert boundary (messageID): the desktop hides messages after it until commit.
+    pub revert_point: Option<String>,
+}
+
+/// How a session spawns its pi children. The weak registry back-reference lets a cold start
+/// wire its fresh child into the event loop.
+#[derive(Clone)]
+pub struct SessionConfig {
+    pub pi_bin: String,
+    pub cwd: PathBuf,
+    pub session_dir: PathBuf,
+    /// The approval extension injected with `-e` (None → no approval flow).
+    pub approval_extension: Option<PathBuf>,
+    /// Base URL the injected extension calls back to (`/internal/permission`).
+    pub callback_url: String,
+    /// Bearer token the extension presents (the bridge password).
+    pub callback_token: String,
+    /// Tools that never need approval (comma list).
+    pub safe_tools: String,
+}
+
+/// The live half of a session: its pi child and the session file pi writes.
+#[derive(Default)]
+struct Runtime {
+    pi: Option<PiRpc>,
+    pi_session_path: Option<PathBuf>,
+}
+
+pub struct Session {
+    pub meta: Mutex<SessionMeta>,
+    pub config: SessionConfig,
+    /// Weak back-reference to the owning registry (patched once the session's Arc exists; a
+    /// cold start needs it to wire its fresh child into the event loop).
+    config_slot: Mutex<std::sync::Weak<Registry>>,
+    runtime: Mutex<Runtime>,
+    pub mirror: Mutex<TranscriptMirror>,
+    inner: Mutex<SessionInner>,
+}
+
+/// Bridge-side state of the live assistant message.
+#[derive(Default)]
+struct SessionInner {
+    /// The assistant message currently being produced (id).
+    live_assistant: Option<String>,
+    /// Content blocks of the live assistant, in order: (kind, accumulated text, first-seen ms).
+    blocks: Vec<(String, String, i64)>,
+    /// toolCallId → the assistant message that asked for it.
+    tool_owner: HashMap<String, String>,
+    /// Last model seen (providerID, modelID).
+    model: Option<(String, String)>,
+    /// Whether the last step errored (decides execution.succeeded vs failed).
+    step_error: Option<String>,
+    /// The running compaction: (evt_id, msg_id) — deltas and the end attach to these ids.
+    compaction: Option<(String, String)>,
+    /// usage of the live step.
+    usage: Option<serde_json::Value>,
+}
+
+/// JSON messages for `GET /api/session/{id}/message`, chronological.
+#[derive(Default)]
+pub struct TranscriptMirror {
+    pub messages: Vec<serde_json::Value>,
+    /// Live tool parts in call order: (part json, owning assistant message id).
+    pub tool_parts: Vec<(Option<serde_json::Value>, String)>,
+}
+
+impl Session {
+    fn new(meta: SessionMeta, config: SessionConfig, pi: Option<PiRpc>, pi_session_path: Option<PathBuf>) -> Self {
+        Session {
+            meta: Mutex::new(meta),
+            config,
+            config_slot: Mutex::new(std::sync::Weak::new()),
+            runtime: Mutex::new(Runtime { pi, pi_session_path }),
+            mirror: Mutex::new(TranscriptMirror::default()),
+            inner: Mutex::new(SessionInner::default()),
+        }
+    }
+
+    fn set_registry(&self, registry: std::sync::Weak<Registry>) {
+        if let Ok(mut slot) = self.config_slot.lock() {
+            *slot = registry;
+        }
+    }
+
+    /// Re-writes registry.json with the current pi path (called right after a successful
+    /// `switch_session` on a cold start, where a capture race could have recorded the child's
+    /// fresh session instead of the switched one).
+    fn persist_session_path(&self) {
+        if let Some(registry) = self.config_slot.lock().ok().and_then(|w| w.upgrade()) {
+            registry.persist();
+        }
+    }
+
+    /// The live child, if any.
+    pub fn pi(&self) -> Option<PiRpc> {
+        self.runtime.lock().ok().and_then(|r| r.pi.clone())
+    }
+
+    /// The session file pi writes (known shortly after the child boots).
+    pub fn pi_session_path(&self) -> Option<PathBuf> {
+        self.runtime.lock().ok().and_then(|r| r.pi_session_path.clone())
+    }
+
+    fn set_pi(&self, pi: PiRpc, pi_session_path: Option<PathBuf>) {
+        if let Ok(mut runtime) = self.runtime.lock() {
+            runtime.pi = Some(pi);
+            if let Some(path) = pi_session_path {
+                runtime.pi_session_path = Some(path);
+            }
+        }
+    }
+
+    /// The child for a real request: spawns (and `switch_session`s onto the stored file) when
+    /// this session came back cold from a restart.
+    pub async fn ensure_live(&self) -> Result<PiRpc, String> {
+        if let Some(pi) = self.pi() {
+            return Ok(pi);
+        }
+        let (args, env) = {
+            let config = &self.config;
+            let session_id = self.meta.lock().map(|m| m.id.clone()).unwrap_or_default();
+            let mut env: Vec<(String, String)> = vec![
+                ("PI_BRIDGE_SESSION_ID".to_string(), session_id),
+                ("PI_BRIDGE_CALLBACK_TOKEN".to_string(), config.callback_token.clone()),
+                ("PI_BRIDGE_SAFE_TOOLS".to_string(), config.safe_tools.clone()),
+            ];
+            let mut args = vec![
+                "--session-dir".to_string(),
+                config.session_dir.display().to_string(),
+            ];
+            if let Some(ext) = &config.approval_extension {
+                args.push("-e".to_string());
+                args.push(ext.display().to_string());
+                env.push(("PI_BRIDGE_CALLBACK_URL".to_string(), config.callback_url.clone()));
+            }
+            (args, env)
+        };
+        let env_refs: Vec<(&str, String)> = env.iter().map(|(k, v)| (k.as_str(), v.clone())).collect();
+        let pi = PiRpc::spawn(&self.config.pi_bin, &self.config.cwd, &args, &env_refs)?;
+        let stored = self.pi_session_path();
+        if let Some(path) = &stored {
+            let switch = pi
+                .request(serde_json::json!({ "type": "switch_session", "sessionPath": path.display().to_string() }))
+                .await?;
+            eprintln!(
+                "pi-bridge: switch_session({}) success={} cancelled={:?} error={:?}",
+                path.display(),
+                switch.success,
+                switch.data.get("cancelled"),
+                switch.error
+            );
+            if !switch.success {
+                return Err("pi refused to load the stored session".into());
+            }
+            // The stored path is authoritative post-switch; persist NOW so the boot-time
+            // capture task (which races the switch and can read the child's fresh session id)
+            // cannot overwrite it with the wrong file.
+            self.persist_session_path();
+        }
+        self.set_pi(pi.clone(), None);
+        // Without this wiring the fresh child's replies never reach SSE or the mirror.
+        let weak = self.config_slot.lock().map(|g| g.clone()).unwrap_or_else(|_| std::sync::Weak::new());
+        if let Some(registry) = weak.upgrade()
+            && let Ok(meta) = self.meta.lock()
+        {
+            registry.wire_events(&meta.id, &pi);
+        }
+        // A cold child loads the user's packages for tens of seconds before it reads stdin;
+        // block until it answers `get_state`, so the caller's first real command lands on a
+        // ready pi instead of racing the boot.
+        for _ in 0..45 {
+            if let Ok(state) = pi.request(serde_json::json!({ "type": "get_state" })).await
+                && state.success {
+                    return Ok(pi);
+                }
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        }
+        Err("pi agent did not become ready within 45s".into())
+    }
+
+    /// Appends the user bubble; `false` when the id is already there (a desktop retry of the
+    /// same prompt must not mint a second bubble).
+    pub fn push_user_message(&self, id: &str, text: &str) -> bool {
+        if let Ok(mut mirror) = self.mirror.lock() {
+            if mirror.messages.iter().any(|m| m.get("id").and_then(|i| i.as_str()) == Some(id)) {
+                return false;
+            }
+            mirror.messages.push(serde_json::json!({
+                "id": id,
+                "type": "user",
+                "text": text,
+                "time": { "created": now_ms() },
+            }));
+            return true;
+        }
+        false
+    }
+
+    fn assistant_json(&self, inner: &SessionInner, id: &str, completed: bool) -> serde_json::Value {
+        let mut content = Vec::new();
+        let ended_at = now_ms();
+        for (kind, text, started_at) in &inner.blocks {
+            let part = if kind == "text" {
+                serde_json::json!({ "type": "text", "text": text })
+            } else {
+                // `time.completed` is what flips the timeline row from "思考中" to
+                // "已思考 N 秒" (`Step::thought`: secs need both created and completed).
+                let time = if completed {
+                    serde_json::json!({ "created": started_at, "completed": ended_at.max(*started_at) })
+                } else {
+                    serde_json::json!({ "created": started_at })
+                };
+                serde_json::json!({ "type": "reasoning", "text": text, "time": time })
+            };
+            content.push(part);
+        }
+        // Tool parts from executed calls, in call order.
+        if let Ok(mirror) = self.mirror.lock() {
+            for tool in &mirror.tool_parts {
+                if tool.1 == id
+                    && let Some(p) = tool.0.clone()
+                {
+                    content.push(p);
+                }
+            }
+        }
+        let time = serde_json::json!({
+            "created": now_ms(),
+            "completed": completed.then(now_ms),
+        });
+        // message.model parses via `ModelRef::parse` — key is `id`, not `modelID`.
+        let mut model = serde_json::Value::Null;
+        if let Some((provider, id)) = &inner.model {
+            model = serde_json::json!({ "providerID": provider, "id": id });
+        }
+        let tokens = tokens_of(inner.usage.as_ref());
+        let cost = inner
+            .usage
+            .as_ref()
+            .and_then(|u| u.pointer("/cost/total"))
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.0);
+        let error = inner.step_error.clone().map(|m| serde_json::json!({ "message": m })).unwrap_or(serde_json::Value::Null);
+        serde_json::json!({
+            "id": id,
+            "type": "assistant",
+            "content": content,
+            "model": model,
+            "time": time,
+            "cost": cost,
+            "tokens": tokens,
+            "error": error,
+        })
+    }
+}
+
+/// PubSub + registry shared by the API handlers and the pi event tasks.
+pub struct Registry {
+    pub hub: Hub,
+    pub sessions: Mutex<HashMap<String, Arc<Session>>>,
+    pub pi_bin: String,
+    pub cwd: PathBuf,
+    pub session_dir: PathBuf,
+    /// Set once at boot: the model/provider catalog child (`/api/model`, `/api/provider`).
+    pub catalog: std::sync::OnceLock<crate::catalog::Catalog>,
+    /// The approval extension injected with `-e` (None → no approval flow).
+    pub approval_extension: Option<PathBuf>,
+    /// Base URL the injected extension calls back to (`/internal/permission`).
+    pub callback_url: String,
+    /// Bearer token the extension presents (the bridge password).
+    pub callback_token: String,
+    /// Tools that never need approval.
+    pub safe_tools: String,
+    /// Interactive forms: pi extension-UI dialogs surfaced to the desktop.
+    pub forms: crate::forms::FormHub,
+}
+
+impl Registry {
+    /// SessionConfig for children this registry spawns.
+    fn session_config(&self) -> SessionConfig {
+        SessionConfig {
+            pi_bin: self.pi_bin.clone(),
+            cwd: self.cwd.clone(),
+            session_dir: self.session_dir.clone(),
+            approval_extension: self.approval_extension.clone(),
+            callback_url: self.callback_url.clone(),
+            callback_token: self.callback_token.clone(),
+            safe_tools: self.safe_tools.clone(),
+        }
+    }
+
+    /// The pi child launch line: session dir plus, when configured, the approval extension.
+    /// `session_id` rides along so the injected extension knows whom it serves.
+    fn child_launch_config(&self, session_id: &str) -> (Vec<String>, Vec<(String, String)>) {
+        let mut args = vec![
+            "--session-dir".to_string(),
+            self.session_dir.display().to_string(),
+        ];
+        let mut env: Vec<(String, String)> = vec![
+            ("PI_BRIDGE_SESSION_ID".to_string(), session_id.to_string()),
+            ("PI_BRIDGE_CALLBACK_TOKEN".to_string(), self.callback_token.clone()),
+            ("PI_BRIDGE_SAFE_TOOLS".to_string(), self.safe_tools.clone()),
+        ];
+        if let Some(ext) = &self.approval_extension {
+            args.push("-e".to_string());
+            args.push(ext.display().to_string());
+            env.push(("PI_BRIDGE_CALLBACK_URL".to_string(), self.callback_url.clone()));
+        }
+        // Test hook: an extra extension for every child (form/dialog flow tests).
+        if let Ok(extra) = std::env::var("PI_BRIDGE_EXTRA_EXTENSION")
+            && !extra.is_empty()
+        {
+            args.push("-e".to_string());
+            args.push(extra);
+        }
+        (args, env)
+    }
+}
+
+/// One row of `registry.json`.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct PersistedSession {
+    id: String,
+    title: String,
+    agent: String,
+    directory: String,
+    created_ms: i64,
+    /// The pi session file; empty until the child first reported it.
+    #[serde(default)]
+    pi_path: String,
+    #[serde(default)]
+    model_provider: String,
+    #[serde(default)]
+    model_id: String,
+}
+
+impl Registry {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        hub: Hub,
+        pi_bin: String,
+        cwd: PathBuf,
+        session_dir: PathBuf,
+        approval_extension: Option<PathBuf>,
+        callback_url: String,
+        callback_token: String,
+        safe_tools: String,
+    ) -> Arc<Self> {
+        let registry = Registry {
+            hub,
+            sessions: Mutex::new(HashMap::new()),
+            pi_bin,
+            cwd,
+            session_dir,
+            catalog: std::sync::OnceLock::new(),
+            approval_extension,
+            callback_url,
+            callback_token,
+            safe_tools,
+            forms: crate::forms::FormHub::default(),
+        };
+        let registry = Arc::new(registry);
+        registry.restore_cold_sessions();
+        registry
+    }
+
+    fn registry_file(&self) -> PathBuf {
+        self.session_dir.join("registry.json")
+    }
+
+    /// Writes `<session_dir>/registry.json` (best effort; a failure only loses restores).
+    pub fn persist(&self) {
+        let Ok(sessions) = self.sessions.lock() else { return };
+        let rows: Vec<PersistedSession> = sessions
+            .values()
+            .filter_map(|s| {
+                let meta = s.meta.lock().ok()?;
+                Some(PersistedSession {
+                    id: meta.id.clone(),
+                    title: meta.title.clone(),
+                    agent: meta.agent.clone(),
+                    directory: meta.directory.clone(),
+                    created_ms: meta.created_ms,
+                    pi_path: s.pi_session_path().map(|p| p.display().to_string()).unwrap_or_default(),
+                    model_provider: meta.model.as_ref().map(|m| m.0.clone()).unwrap_or_default(),
+                    model_id: meta.model.as_ref().map(|m| m.1.clone()).unwrap_or_default(),
+                })
+            })
+            .collect();
+        if let Ok(body) = serde_json::to_string_pretty(&rows) {
+            let _ = std::fs::write(self.registry_file(), body);
+        }
+    }
+
+    /// Rebuilds cold sessions from `registry.json` + the pi session files.
+    fn restore_cold_sessions(self: &Arc<Self>) {
+        let Ok(text) = std::fs::read_to_string(self.registry_file()) else { return };
+        let registry_arc = self.clone();
+        let Ok(rows) = serde_json::from_str::<Vec<PersistedSession>>(&text) else {
+            eprintln!("pi-bridge: registry.json unreadable; starting without restored sessions");
+            return;
+        };
+        let mut restored = 0;
+        for row in rows {
+            let config = self.session_config();
+            let session = Arc::new(Session::new(
+                SessionMeta {
+                    id: row.id.clone(),
+                    title: row.title.clone(),
+                    directory: row.directory.clone(),
+                    project_id: String::new(),
+                    agent: row.agent.clone(),
+                    created_ms: row.created_ms,
+                    model: (!row.model_provider.is_empty()).then(|| (row.model_provider.clone(), row.model_id.clone())),
+                    revert_point: None,
+                },
+                config,
+                None,
+                (!row.pi_path.is_empty()).then(|| PathBuf::from(&row.pi_path)),
+            ));
+            if let Some(path) = session.pi_session_path() {
+                let found = session.rebuild_mirror_from_pi_file(&path);
+                if !found {
+                    eprintln!("pi-bridge: pi session file missing for {}; transcript starts empty", row.id);
+                }
+            }
+            if let Ok(mut sessions) = self.sessions.lock() {
+                sessions.insert(row.id.clone(), session.clone());
+            }
+            // Now that the Arc exists, give the session its registry back-reference.
+            session.set_registry(Arc::downgrade(&registry_arc));
+            restored += 1;
+        }
+        if restored > 0 {
+            eprintln!("pi-bridge: restored {restored} session(s) from {}", self.registry_file().display());
+        }
+    }
+
+    /// Spawns the pi child, wires the event task, returns the new session. `wanted_id` is the
+    /// desktop's client-minted session id (`create_session_as`) — adopt it when given, because
+    /// its very next request is `POST /api/session/{that-id}/prompt`.
+    pub fn create_session(self: &Arc<Self>, wanted_id: Option<&str>, directory: &str, agent: &str) -> Result<Arc<Session>, String> {
+        let session_id = wanted_id.map(str::to_owned).unwrap_or_else(|| new_id("ses_"));
+        let config = self.session_config();
+        let (args, env) = self.child_launch_config(&session_id);
+        let env_refs: Vec<(&str, String)> = env.iter().map(|(k, v)| (k.as_str(), v.clone())).collect();
+        let pi = PiRpc::spawn(&self.pi_bin, &self.cwd, &args, &env_refs)?;
+        let meta = SessionMeta {
+            id: session_id,
+            title: "New session".into(),
+            directory: directory.to_owned(),
+            project_id: String::new(),
+            agent: agent.to_owned(),
+            created_ms: now_ms(),
+            model: None,
+            revert_point: None,
+        };
+        let session = Arc::new(Session::new(meta.clone(), config, Some(pi.clone()), None));
+        session.set_registry(Arc::downgrade(self));
+        self.sessions.lock().map_err(|_| "registry poisoned")?.insert(meta.id.clone(), session.clone());
+        self.wire_events(&meta.id, &pi);
+        self.persist();
+        Ok(session)
+    }
+
+    /// Wires one child's stdout into the registry's event loop.
+    fn wire_events(self: &Arc<Self>, sid: &str, pi: &PiRpc) {
+        let (tx, mut rx) = mpsc::unbounded_channel::<PiEvent>();
+        pi.set_events(tx);
+        let reg = self.clone();
+        let sid = sid.to_owned();
+        // Learn the pi session file once the child is up, so the registry can restore it.
+        let path_pi = pi.clone();
+        let path_reg = self.clone();
+        let path_sid = sid.clone();
+        tokio::spawn(async move {
+            let state = path_pi.request(serde_json::json!({ "type": "get_state" })).await;
+            match state {
+                Ok(state) => {
+                    let session_id = state.data.get("sessionId").and_then(|v| v.as_str()).unwrap_or("").to_owned();
+                    // pi creates the file lazily; poll briefly for it to appear.
+                    let mut path = None;
+                    for _ in 0..15 {
+                        path = find_session_file(&path_reg.session_dir, &session_id);
+                        if path.is_some() {
+                            break;
+                        }
+                        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                    }
+                    eprintln!(
+                        "pi-bridge: session {path_sid} pi sessionId={session_id} file={}",
+                        path.as_ref().map(|p| p.display().to_string()).unwrap_or_else(|| "not found".into())
+                    );
+                    if let (Some(path), Some(session)) = (path, path_reg.session(&path_sid))
+                        // Cold-restored sessions already know their file (and a switch may be
+                        // in flight); only fill the blank, never overwrite.
+                        && session.pi_session_path().is_none()
+                    {
+                        session.set_pi(path_pi.clone(), Some(path));
+                        path_reg.persist();
+                    }
+                }
+                Err(e) => eprintln!("pi-bridge: session {path_sid} get_state failed: {e}"),
+            }
+        });
+        tokio::spawn(async move {
+            while let Some(event) = rx.recv().await {
+                match event {
+                    PiEvent::Event(record) => reg.on_pi_event(&sid, record),
+                    PiEvent::Exited(code) => {
+                        eprintln!("pi-bridge: session {sid} pi exited ({code:?})");
+                        // A cold session stays in the registry; only a live child is lost.
+                        if let Some(session) = reg.session(&sid) {
+                            session.mark_dead();
+                        }
+                        reg.hub.publish("session.execution.failed", serde_json::json!({
+                            "sessionID": sid,
+                            "error": { "message": "the pi agent exited" },
+                            "eventID": format!("evt_{}", Uuid::new_v4().simple()),
+                        }));
+                        break;
+                    }
+                    PiEvent::Broken(e) => eprintln!("pi-bridge: session {sid} pi stream broken: {e}"),
+                }
+            }
+        });
+    }
+
+    /// One pi event → OpenCode SSE records + mirror updates.
+    fn on_pi_event(self: &Arc<Self>, sid: &str, record: serde_json::Value) {
+        let ty = record.get("type").and_then(|t| t.as_str()).unwrap_or("").to_owned();
+        match ty.as_str() {
+            "message_start" | "message_end" => self.on_message_boundary(sid, ty.as_str(), &record),
+            "message_update" => self.on_message_update(sid, &record),
+            "tool_execution_start" => self.on_tool_start(sid, &record),
+            "tool_execution_update" => self.on_tool_update(sid, &record),
+            "tool_execution_end" => self.on_tool_end(sid, &record),
+            "turn_end" => self.on_turn_end(sid, &record),
+            "agent_settled" => self.on_agent_settled(sid, &record),
+            "compaction_start" | "compaction_delta" | "compaction_end" => {
+                self.on_pi_compaction(sid, ty.as_str(), &record)
+            }
+            "extension_ui_request" => self.on_extension_ui(sid, &record),
+            _ => {}
+        }
+    }
+
+    fn publish(&self, sid: &str, ty: &str, mut data: serde_json::Value) {
+        if let Some(obj) = data.as_object_mut() {
+            obj.insert("sessionID".into(), serde_json::Value::String(sid.to_owned()));
+        }
+        self.hub.publish(ty, data);
+    }
+
+    fn on_message_boundary(self: &Arc<Self>, sid: &str, boundary: &str, record: &serde_json::Value) {
+        let Some(message) = record.get("message") else { return };
+        let role = message.get("role").and_then(|r| r.as_str()).unwrap_or("");
+        let Some(session) = self.session(sid) else { return };
+
+        if boundary == "message_end" && role == "user" {
+            // The desktop bubble is emitted when the prompt is accepted (see `submit_prompt`);
+            // pi's echo carries no id, so it is ignored here.
+            return;
+        }
+        if role != "assistant" {
+            return;
+        }
+
+        if boundary == "message_start" {
+            let mid = new_id("msg_");
+            let provider = message.get("provider").and_then(|v| v.as_str()).unwrap_or("").to_owned();
+            let model = message.get("model").and_then(|v| v.as_str()).unwrap_or("").to_owned();
+            {
+                let Ok(mut inner) = session.inner.lock() else { return };
+                inner.live_assistant = Some(mid.clone());
+                inner.blocks.clear();
+                inner.step_error = None;
+                inner.usage = None;
+                if !provider.is_empty() && !model.is_empty() {
+                    inner.model = Some((provider.clone(), model.clone()));
+                }
+            }
+            if !provider.is_empty() && !model.is_empty() {
+                session.set_model(&provider, &model);
+            }
+            let mut data = serde_json::json!({ "assistantMessageID": mid });
+            if !provider.is_empty() && !model.is_empty() {
+                data["model"] = serde_json::json!({ "providerID": provider, "id": model });
+            }
+            self.publish(sid, "session.step.started", data);
+        } else {
+            // message_end: finalize each tracked block's text (the reducer keeps live-streamed
+            // text over shorter page copies, and `*.ended` carries the authoritative full text).
+            let (mid, blocks) = {
+                let Ok(inner) = session.inner.lock() else { return };
+                (inner.live_assistant.clone(), inner.blocks.clone())
+            };
+            let Some(mid) = mid else { return };
+            let mut text_ordinal = 0usize;
+            let mut reasoning_ordinal = 0usize;
+            for (kind, text, _block_start) in &blocks {
+                let (ty, ordinal) = if kind == "text" {
+                    ("session.text.ended".to_string(), text_ordinal)
+                } else {
+                    ("session.reasoning.ended".to_string(), reasoning_ordinal)
+                };
+                if kind == "text" {
+                    text_ordinal += 1;
+                } else {
+                    reasoning_ordinal += 1;
+                }
+                self.publish(sid, &ty, serde_json::json!({
+                    "assistantMessageID": mid,
+                    "ordinal": ordinal,
+                    "text": text,
+                }));
+            }
+            // The message_end record carries the FINAL usage (message_update snapshots run at
+            // zero until the provider reports); prefer it for the step's tokens.
+            if let Some(usage) = message.get("usage").filter(|u| u.is_object() && u.get("totalTokens").and_then(|t| t.as_u64()).unwrap_or(0) > 0)
+                && let Ok(mut inner) = session.inner.lock()
+            {
+                inner.usage = Some(usage.clone());
+            }
+
+            // An errored step must surface as `session.step.failed`, not a silently-empty reply.
+            if message.get("stopReason").and_then(|v| v.as_str()) == Some("error")
+                && let Some(error) = message.get("errorMessage").and_then(|v| v.as_str())
+                && let Ok(mut inner) = session.inner.lock()
+            {
+                inner.step_error = Some(error.to_owned());
+            }
+
+            // Register the message's tool calls as owners of their upcoming executions.
+            if let Some(content) = message.get("content").and_then(|c| c.as_array())
+                && let Ok(mut inner) = session.inner.lock()
+            {
+                for block in content {
+                    if block.get("type").and_then(|t| t.as_str()) == Some("toolCall")
+                        && let (Some(call_id), Some(mid_slot)) = (block.get("id").and_then(|i| i.as_str()), inner.live_assistant.clone())
+                    {
+                        inner.tool_owner.insert(call_id.to_owned(), mid_slot);
+                    }
+                }
+            }
+        }
+    }
+
+    fn on_message_update(self: &Arc<Self>, sid: &str, record: &serde_json::Value) {
+        let Some(event) = record.get("assistantMessageEvent") else { return };
+        let Some(kind) = event.get("type").and_then(|t| t.as_str()) else { return };
+        let Some(session) = self.session(sid) else { return };
+        let Some(mid) = session.inner.lock().ok().and_then(|inner| inner.live_assistant.clone()) else { return };
+
+        let is_text = kind == "text_delta";
+        let is_thinking = kind == "thinking_delta";
+        if !is_text && !is_thinking {
+            return;
+        }
+        let Some(delta) = event.get("delta").and_then(|d| d.as_str()) else { return };
+        let content_index = event.get("contentIndex").and_then(|i| i.as_u64()).unwrap_or(0) as usize;
+        // The record carries the live usage snapshot; keep the latest for step end.
+        if let Some(usage) = record.get("usage").filter(|u| u.is_object()).cloned()
+            && let Ok(mut inner) = session.inner.lock()
+        {
+            inner.usage = Some(usage.clone());
+        }
+
+        let (ordinal, is_new) = {
+            let Ok(mut inner) = session.inner.lock() else { return };
+            let kind_name = if is_text { "text" } else { "reasoning" };
+            // Map the block index to its per-kind ordinal from the block table.
+            let mut seen: usize = 0;
+            let mut ordinal_for_index: Option<usize> = None;
+            for (idx, (block_kind, _, _)) in inner.blocks.iter().enumerate() {
+                if block_kind == kind_name {
+                    if idx == content_index {
+                        ordinal_for_index = Some(seen);
+                    }
+                    seen += 1;
+                }
+            }
+            let _ = content_index;
+            match ordinal_for_index {
+                Some(o) => (o, false),
+                None => {
+                    // A block we have not seen: pi emits blocks in index order, so append.
+                    let o = inner.blocks.iter().filter(|(k, _, _)| k == kind_name).count();
+                    inner.blocks.push((kind_name.to_owned(), String::new(), now_ms()));
+                    (o, true)
+                }
+            }
+        };
+
+        if is_new {
+            let ty = if is_text { "session.text.started" } else { "session.reasoning.started" };
+            self.publish(sid, ty, serde_json::json!({ "assistantMessageID": mid, "ordinal": ordinal }));
+        }
+        // Accumulate for the mirror.
+        {
+            let Ok(mut inner) = session.inner.lock() else { return };
+            if let Some(slot) = inner.blocks.get_mut(content_index) {
+                slot.1.push_str(delta);
+            }
+        }
+        let ty = if is_text { "session.text.delta" } else { "session.reasoning.delta" };
+        self.publish(sid, ty, serde_json::json!({
+            "assistantMessageID": mid,
+            "ordinal": ordinal,
+            "delta": delta,
+        }));
+    }
+
+    fn on_tool_start(self: &Arc<Self>, sid: &str, record: &serde_json::Value) {
+        let Some(session) = self.session(sid) else { return };
+        let call_id = record.get("toolCallId").and_then(|v| v.as_str()).unwrap_or("").to_owned();
+        let name = record.get("toolName").and_then(|v| v.as_str()).unwrap_or("").to_owned();
+        let args = record.get("args").cloned().unwrap_or(serde_json::json!({}));
+        let mid = session.inner.lock().ok().and_then(|inner| {
+            inner.tool_owner.get(&call_id).cloned().or_else(|| inner.live_assistant.clone())
+        });
+        let Some(mid) = mid else { return };
+        let part = serde_json::json!({
+            "type": "tool",
+            "id": call_id,
+            "name": name,
+            "state": { "status": "running", "input": args.clone(), "metadata": {} },
+        });
+        if let Ok(mut mirror) = session.mirror.lock() {
+            mirror.tool_parts.push((Some(part), mid.clone()));
+        }
+        self.publish(sid, "session.tool.called", serde_json::json!({
+            "assistantMessageID": mid, "id": call_id, "name": name, "input": args,
+        }));
+    }
+
+    fn on_tool_update(self: &Arc<Self>, sid: &str, record: &serde_json::Value) {
+        let Some(session) = self.session(sid) else { return };
+        let Some(call_id) = record.get("toolCallId").and_then(|v| v.as_str()) else { return };
+        let mid = session.inner.lock().ok().and_then(|inner| {
+            inner.tool_owner.get(call_id).cloned().or_else(|| inner.live_assistant.clone())
+        });
+        let Some(mid) = mid else { return };
+        let output = text_of(record.get("partialResult"));
+        self.publish(sid, "session.tool.progress", serde_json::json!({
+            "assistantMessageID": mid, "id": call_id, "metadata": { "output": output },
+        }));
+    }
+
+    fn on_tool_end(self: &Arc<Self>, sid: &str, record: &serde_json::Value) {
+        let Some(session) = self.session(sid) else { return };
+        let Some(call_id) = record.get("toolCallId").and_then(|v| v.as_str()) else { return };
+        let is_error = record.get("isError").and_then(|v| v.as_bool()).unwrap_or(false);
+        let (mid, metadata, content) = {
+            let output = text_of(record.get("result"));
+            let content = content_of(record.get("result"));
+            let mid = session.inner.lock().ok().and_then(|inner| {
+                inner.tool_owner.get(call_id).cloned().or_else(|| inner.live_assistant.clone())
+            });
+            (mid, serde_json::json!({ "output": output }), content)
+        };
+        let Some(mid) = mid else { return };
+        if let Ok(mut mirror) = session.mirror.lock() {
+            for (part, _owner) in mirror.tool_parts.iter_mut().rev() {
+                if let Some(p) = part
+                    && p.get("id").and_then(|i| i.as_str()) == Some(call_id)
+                {
+                    let status = if is_error { "error" } else { "completed" };
+                    p["state"]["status"] = serde_json::Value::String(status.into());
+                    p["state"]["metadata"] = metadata.clone();
+                    // `state.content` is where the desktop reads image attachments
+                    // (`parse_attachments`) and the output text (`keep_tool_output`).
+                    p["state"]["content"] = content.clone();
+                    if is_error {
+                        p["state"]["error"] = metadata.clone();
+                    }
+                }
+            }
+        }
+        let (ty, mut data) = if is_error {
+            ("session.tool.failed", serde_json::json!({ "id": call_id, "error": metadata, "content": content }))
+        } else {
+            ("session.tool.success", serde_json::json!({ "id": call_id, "metadata": metadata, "content": content }))
+        };
+        data["assistantMessageID"] = serde_json::Value::String(mid);
+        self.publish(sid, ty, data);
+    }
+
+    fn on_turn_end(self: &Arc<Self>, sid: &str, _record: &serde_json::Value) {
+        let Some(session) = self.session(sid) else { return };
+        let (mid, error, usage) = {
+            let Ok(inner) = session.inner.lock() else { return };
+            (inner.live_assistant.clone(), inner.step_error.clone(), inner.usage.clone())
+        };
+        let Some(mid) = mid else { return };
+        let failed = error.is_some();
+        let json = {
+            let Ok(inner) = session.inner.lock() else { return };
+            session.assistant_json(&inner, &mid, true)
+        };
+        if let Ok(mut mirror) = session.mirror.lock() {
+            mirror.messages.push(json);
+        }
+        let mut data = serde_json::json!({ "assistantMessageID": mid.clone() });
+        if let Some(usage) = &usage {
+            data["tokens"] = opencode_tokens(usage);
+            data["cost"] = usage.pointer("/cost/total").cloned().unwrap_or(serde_json::json!(0.0));
+        }
+        if let Ok(mut inner) = session.inner.lock() {
+            inner.live_assistant = None;
+            inner.blocks.clear();
+        }
+        let ty = if failed { "session.step.failed" } else { "session.step.ended" };
+        if failed {
+            data["error"] = serde_json::json!({ "message": error.clone().unwrap_or_default() });
+        }
+        self.publish(sid, ty, data);
+    }
+
+    fn on_agent_settled(self: &Arc<Self>, sid: &str, record: &serde_json::Value) {
+        let aborted = record.get("aborted").and_then(|v| v.as_bool()).unwrap_or(false);
+        let failed = self.session(sid).and_then(|s| s.inner.lock().ok().map(|inner| inner.step_error.is_some())).unwrap_or(false);
+        let (ty, reason) = if aborted {
+            ("session.execution.interrupted", serde_json::Value::String("aborted".into()))
+        } else if failed {
+            ("session.execution.failed", serde_json::Value::String("error".into()))
+        } else {
+            ("session.execution.succeeded", serde_json::Value::Null)
+        };
+        let event_id = format!("evt_{}", Uuid::new_v4().simple());
+        let mut data = serde_json::json!({ "eventID": event_id });
+        if !reason.is_null() {
+            data["reason"] = reason;
+        }
+        // Top-level `id` too (`event_line` copies it to `executionEventID` for dedup).
+        self.hub.publish_with_id(ty, data, event_id);
+    }
+
+    /// pi `compaction_*` → opencode `session.compaction.*`（reducer: started 建 Running、
+    /// delta 追加 summary、end/failed 落定；失败/中止都翻译为 `.failed`）。
+    fn on_pi_compaction(self: &Arc<Self>, sid: &str, pi_ty: &str, record: &serde_json::Value) {
+        let reason = record.get("reason").and_then(|v| v.as_str()).unwrap_or("manual").to_owned();
+        let evt_suffix = Uuid::new_v4().simple().to_string();
+        match pi_ty {
+            "compaction_start" => {
+                let evt_id = format!("evt_{evt_suffix}");
+                let msg_id = format!("msg_{evt_suffix}");
+                if let Some(session) = self.session(sid)
+                    && let Ok(mut inner) = session.inner.lock()
+                {
+                    inner.compaction = Some((evt_id.clone(), msg_id));
+                }
+                let event_id = evt_id.clone();
+                self.hub.publish_with_id(
+                    "session.compaction.started",
+                    serde_json::json!({ "sessionID": sid, "reason": reason }),
+                    event_id,
+                );
+            }
+            "compaction_delta" => {
+                let text = record
+                    .get("delta")
+                    .or_else(|| record.get("text"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                self.hub.publish(
+                    "session.compaction.delta",
+                    serde_json::json!({ "sessionID": sid, "text": text }),
+                );
+            }
+            "compaction_end" => {
+                let aborted = record.get("aborted").and_then(|v| v.as_bool()).unwrap_or(false);
+                let error_message = record.get("errorMessage").and_then(|v| v.as_str());
+                let result = record.get("result");
+                // The compaction the desktop holds, from our start's ids.
+                let msg_compaction = self.session(sid).and_then(|s| {
+                    s.inner.lock().ok().and_then(|inner| inner.compaction.clone())
+                });
+                let (evt_id, msg_id) = msg_compaction
+                    .unwrap_or_else(|| (format!("evt_{evt_suffix}"), format!("msg_{evt_suffix}")));
+
+                let (ty, data) = if aborted {
+                    (
+                        "session.compaction.failed",
+                        serde_json::json!({
+                            "sessionID": sid,
+                            "reason": reason,
+                            "error": { "type": "aborted", "message": "compaction 已中止" },
+                        }),
+                    )
+                } else if let Some(message) = error_message {
+                    (
+                        "session.compaction.failed",
+                        serde_json::json!({
+                            "sessionID": sid,
+                            "reason": reason,
+                            "error": { "type": "error", "message": message },
+                        }),
+                    )
+                } else {
+                    let summary = result
+                        .and_then(|r| r.get("summary"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_owned();
+                    let usage = result.and_then(|r| r.get("usage")).cloned();
+                    (
+                        "session.compaction.ended",
+                        serde_json::json!({
+                            "sessionID": sid,
+                            "reason": reason,
+                            "text": summary,
+                            "tokens": usage.as_ref().map(crate::session::opencode_tokens_pub).unwrap_or(serde_json::Value::Null),
+                        }),
+                    )
+                };
+
+                // 镜像：页面读取需要的 compaction 消息（parse_message "compaction" 形状）。
+                let is_failed = ty == "session.compaction.failed";
+                if let Some(session) = self.session(sid)
+                    && let Ok(mut mirror) = session.mirror.lock()
+                {
+                    let mut m = serde_json::json!({
+                        "id": msg_id,
+                        "type": "compaction",
+                        "status": if is_failed { "failed" } else { "completed" },
+                        "reason": reason,
+                        "summary": data.get("text").and_then(|v| v.as_str()).unwrap_or(""),
+                        "time": { "created": now_ms() },
+                    });
+                    if let Some(tokens) = data.get("tokens").filter(|t| t.is_object()) {
+                        m["tokens"] = tokens.clone();
+                    }
+                    if let Some(error) = data.get("error").filter(|e| e.is_object()) {
+                        m["error"] = error.clone();
+                    }
+                    mirror.messages.push(m);
+                    if let Ok(mut inner) = session.inner.lock() {
+                        inner.compaction = None;
+                    }
+                }
+
+                self.hub.publish_with_id(ty, data, evt_id);
+            }
+            _ => {}
+        }
+    }
+
+    /// pi `extension_ui_request`: dialog methods (select/confirm/input/editor) become desktop
+    /// forms; pi blocks until the bridge answers with `extension_ui_response`. Fire-and-forget
+    /// methods (notify/setStatus/setWidget/…) are ignored for now.
+    fn on_extension_ui(self: &Arc<Self>, sid: &str, record: &serde_json::Value) {
+        let method = record.get("method").and_then(|m| m.as_str()).unwrap_or("");
+        if !matches!(method, "select" | "confirm" | "input" | "editor") {
+            return;
+        }
+        let Some((form_id, form)) = self.forms.create(sid, record) else { return };
+        // A pi-side timeout auto-resolves the dialog; expire the desktop form at the same
+        // moment so a late answer is never sent to a request pi already forgot.
+        if let Some(timeout_ms) = record.get("timeout").and_then(|t| t.as_u64()) {
+            let hub = self.forms.clone();
+            let reg = self.clone();
+            let fid = form_id.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_millis(timeout_ms)).await;
+                if let Some((session, _response)) = hub.cancel(&fid) {
+                    reg.hub.publish("form.cancelled", serde_json::json!({ "sessionID": session, "id": fid }));
+                }
+            });
+        }
+        self.hub.publish("form.created", form);
+    }
+
+    pub fn session(&self, sid: &str) -> Option<Arc<Session>> {
+        self.sessions.lock().ok()?.get(sid).cloned()
+    }
+
+    /// Removes a session, kills its pi child and deletes the pi session file
+    /// (`DELETE /api/session/{id}` — opencode semantics: deleting removes the stored session).
+    pub fn remove_session(&self, sid: &str) -> Result<(), String> {
+        let session = self.sessions.lock().map_err(|_| "registry poisoned")?.remove(sid);
+        match session {
+            Some(session) => {
+                if let Some(path) = session.pi_session_path() {
+                    let _ = std::fs::remove_file(&path);
+                }
+                session.shutdown();
+                self.persist();
+                Ok(())
+            }
+            // Idempotent: a second DELETE for an already-gone session succeeds, so the
+            // desktop's retry/toast never reports a failure for work that was done.
+            None => Ok(()),
+        }
+    }
+
+    /// All sessions, newest first.
+    pub fn list(&self) -> Vec<SessionMeta> {
+        let Ok(sessions) = self.sessions.lock() else { return Vec::new() };
+        let mut metas: Vec<SessionMeta> = sessions
+            .values()
+            .filter_map(|s| s.meta.lock().ok().map(|m| m.clone()))
+            .collect();
+        metas.sort_by_key(|m| std::cmp::Reverse(m.created_ms));
+        metas
+    }
+}
+
+/// Minted ids shared with the API layer.
+pub fn new_id_pub(prefix: &str) -> String {
+    new_id(prefix)
+}
+
+/// The pi→opencode usage normalization, shared with the compaction translation.
+pub fn opencode_tokens_pub(usage: &serde_json::Value) -> serde_json::Value {
+    opencode_tokens(usage)
+}
+
+impl Session {
+    /// Stages a revert at `messageID` (the desktop hides messages after it).
+    pub fn stage_revert(&self, message_id: &str) {
+        if let Ok(mut meta) = self.meta.lock() {
+            meta.revert_point = Some(message_id.to_owned());
+        }
+    }
+
+    /// Clears a staged revert (`DELETE /revert`): nothing was deleted, the desktop just
+    /// shows everything again.
+    pub fn clear_revert(&self) {
+        if let Ok(mut meta) = self.meta.lock() {
+            meta.revert_point = None;
+        }
+    }
+
+    pub fn revert_point(&self) -> Option<String> {
+        self.meta.lock().ok().and_then(|m| m.revert_point.clone())
+    }
+
+    /// Commits the staged revert: kills the live child, truncates the pi session file and the
+    /// mirror to just before `message_id`, then reports the new tail via
+    /// `session.revert.committed {to}` (the desktop truncates its own transcript on it).
+    /// `message_id` is the desktop-visible id; entries whose ids embed a pi entry id
+    /// (`msg_<entryid>`, restored transcripts) truncate the file precisely, live-minted ids
+    /// fall back to dropping the file tail from the matching role's last entry.
+    pub fn commit_revert(&self, message_id: &str) -> Result<(), String> {
+        self.shutdown(); // a live child would keep writing the entries we are removing
+        let Some(src) = self.pi_session_path() else {
+            return Err("该会话还没有 pi 会话文件".into());
+        };
+        let text = std::fs::read_to_string(&src).map_err(|e| format!("read {}: {e}", src.display()))?;
+
+        // Locate `message_id` in the mirror for the role fallback.
+        let role = {
+            let Ok(mirror) = self.mirror.lock() else { return Err("mirror poisoned".into()) };
+            mirror
+                .messages
+                .iter()
+                .find(|m| m.get("id").and_then(|i| i.as_str()) == Some(message_id))
+                .map(|m| m.get("type").and_then(|t| t.as_str()).unwrap_or("").to_owned())
+        };
+
+        let mut kept: Vec<&str> = Vec::new();
+        let mut cut = false;
+        if let Some(entry_id) = message_id.strip_prefix("msg_") {
+            // Precise: keep everything not in the boundary entry's descendant set. Ancestors
+            // first — walk parent links from every entry; entries whose chain does NOT pass
+            // through the boundary (i.e. boundary itself and its descendants) are dropped.
+            let mut parents: HashMap<String, String> = HashMap::new();
+            let mut lines_by_id: HashMap<String, &str> = HashMap::new();
+            for line in text.lines() {
+                if let Ok(v) = serde_json::from_str::<serde_json::Value>(line)
+                    && let Some(id) = v.get("id").and_then(|x| x.as_str())
+                {
+                    if let Some(parent) = v.get("parentId").and_then(|x| x.as_str()) {
+                        parents.insert(id.to_owned(), parent.to_owned());
+                    }
+                    if id == entry_id {
+                        cut = true;
+                    } else {
+                        lines_by_id.insert(id.to_owned(), line);
+                    }
+                }
+            }
+            if !cut {
+                return Err(format!("message {message_id} not found in the pi session file"));
+            }
+            // Ancestor chain of the boundary (excluding it).
+            let mut keep: std::collections::HashSet<String> = std::collections::HashSet::new();
+            let mut cursor = parents.get(entry_id).cloned();
+            while let Some(id) = cursor {
+                keep.insert(id.clone());
+                cursor = parents.get(&id).cloned();
+            }
+            for line in text.lines() {
+                if let Ok(v) = serde_json::from_str::<serde_json::Value>(line)
+                    && let Some(id) = v.get("id").and_then(|x| x.as_str())
+                    && (v.get("type").and_then(|t| t.as_str()) == Some("session") || keep.contains(id)) {
+                        kept.push(line);
+                    }
+            }
+            let _ = lines_by_id;
+        } else {
+            // Live-minted id: drop the file tail from the last entry of the same role.
+            let want_role = role.as_deref().unwrap_or("user");
+            let mut last_idx: Option<usize> = None;
+            for (i, line) in text.lines().enumerate() {
+                if let Ok(v) = serde_json::from_str::<serde_json::Value>(line)
+                    && v.get("type").and_then(|t| t.as_str()) == Some("message")
+                    && let Some(m) = v.get("message")
+                    && m.get("role").and_then(|r| r.as_str()) == Some(want_role)
+                {
+                    last_idx = Some(i);
+                }
+            }
+            let Some(last_idx) = last_idx else {
+                return Err(format!("message {message_id} not found in the pi session file"));
+            };
+            for (i, line) in text.lines().enumerate() {
+                if i < last_idx {
+                    kept.push(line);
+                } else {
+                    cut = true;
+                }
+            }
+        }
+        if !cut {
+            return Err(format!("message {message_id} not found in the pi session file"));
+        }
+
+        // Backup, then replace the pi session file.
+        let backup = src.with_extension("jsonl.revert-bak");
+        std::fs::copy(&src, &backup).map_err(|e| format!("backup {}: {e}", src.display()))?;
+        std::fs::write(&src, kept.join("\n") + "\n").map_err(|e| format!("write {}: {e}", src.display()))?;
+
+        // Rebuild the mirror from the truncated file.
+        {
+            let Ok(mut mirror) = self.mirror.lock() else { return Err("mirror poisoned".into()) };
+            mirror.messages.clear();
+            mirror.tool_parts.clear();
+        }
+        self.rebuild_mirror_from_pi_file(&src);
+        if let Ok(mut meta) = self.meta.lock() {
+            meta.revert_point = None;
+        }
+        Ok(())
+    }
+
+    /// Removes a dangling trailing user message (a prompt whose run never produced a reply —
+    /// e.g. the bridge died mid-turn). `true` when one was taken back.
+    pub fn take_back_dangling_prompt(&self) -> bool {
+        let Ok(mut mirror) = self.mirror.lock() else { return false };
+        if matches!(
+            mirror.messages.last().map(|m| m.get("type").and_then(|t| t.as_str())),
+            Some(Some("user"))
+        ) {
+            mirror.messages.pop();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// First prompt names the session (Desktop shows it in the tab and menus).
+    pub fn set_title_if_new(&self, text: &str) {
+        let Ok(mut meta) = self.meta.lock() else { return };
+        if meta.title != "New session" {
+            return;
+        }
+        let mut title: String = text.trim().lines().next().unwrap_or("").chars().take(80).collect();
+        if title.is_empty() {
+            title = "New session".into();
+        }
+        meta.title = title;
+    }
+
+    pub fn created_ms(&self) -> i64 {
+        self.meta.lock().map(|m| m.created_ms).unwrap_or(0)
+    }
+
+    /// Records the session's model (`…/model` switches, prompt-carried models, live steps).
+    pub fn set_model(&self, provider: &str, id: &str) {
+        if provider.is_empty() || id.is_empty() {
+            return;
+        }
+        if let Ok(mut meta) = self.meta.lock() {
+            meta.model = Some((provider.to_owned(), id.to_owned()));
+        }
+    }
+
+    #[allow(dead_code)] // for the upcoming revert/compact work
+    pub fn current_model(&self) -> Option<(String, String)> {
+        self.meta.lock().ok().and_then(|m| m.model.clone())
+    }
+
+    /// The child died: go cold (a later prompt respawns onto the stored session file).
+    fn mark_dead(&self) {
+        if let Ok(mut runtime) = self.runtime.lock() {
+            runtime.pi = None;
+        }
+    }
+
+    /// Kills the pi child (registry eviction / DELETE rollback).
+    pub fn shutdown(&self) {
+        if let Ok(mut runtime) = self.runtime.lock()
+            && let Some(pi) = runtime.pi.take()
+        {
+            pi.abort_child();
+        }
+    }
+
+    /// Creates a forked session from this one (`POST …/fork`): copies the pi session file,
+    /// keeping the ancestor chain of `before`'s pi entry (opencode forks BEFORE the message),
+    /// or everything when `before` is None/unmappable. Returns (new session, new pi file).
+    /// The fork starts cold; its first prompt respawns pi on the copied file.
+    pub fn fork_from(
+        &self,
+        registry: &Arc<Registry>,
+        wanted_id: &str,
+        before_opencode_id: Option<&str>,
+    ) -> Result<(Arc<Session>, PathBuf), String> {
+        let src = self.pi_session_path().ok_or("该会话还没有 pi 会话文件（从未对话）")?;
+        let before_entry = before_opencode_id.and_then(|id| id.strip_prefix("msg_").map(str::to_owned));
+
+        let text = std::fs::read_to_string(&src).map_err(|e| format!("read {}: {e}", src.display()))?;
+
+        // Split the session header (type=session, no parentId) from the entries: the header is
+        // ALWAYS kept (pi rejects a file without it), and `before` truncation applies to the
+        // entry tree only.
+        let mut header_line: Option<&str> = None;
+        let mut body: Vec<(&str, serde_json::Value)> = Vec::new();
+        for line in text.lines() {
+            let parsed = serde_json::from_str::<serde_json::Value>(line);
+            if let Ok(v) = parsed {
+                if v.get("type").and_then(|t| t.as_str()) == Some("session") && v.get("parentId").is_none() {
+                    header_line = Some(line);
+                } else {
+                    body.push((line, v));
+                }
+            }
+        }
+
+        let mut out_lines: Vec<String> = Vec::new();
+        if let Some(header) = header_line {
+            out_lines.push(header.to_owned());
+        }
+        match before_entry {
+            None => out_lines.extend(body.iter().map(|(line, _)| (*line).to_owned())),
+            Some(entry_id) => {
+                // id → (parentId, line); keep the ancestor chain of the boundary entry
+                // (excluding the boundary itself — "fork BEFORE this message").
+                let mut by_id: HashMap<String, (String, String)> = HashMap::new();
+                for (line, v) in &body {
+                    if let (Some(id), Some(parent)) = (
+                        v.get("id").and_then(|x| x.as_str()).map(str::to_owned),
+                        v.get("parentId").and_then(|x| x.as_str()).map(str::to_owned),
+                    ) {
+                        by_id.insert(id, (parent, (*line).to_owned()));
+                    }
+                }
+                let mut keep: std::collections::HashSet<String> = std::collections::HashSet::new();
+                let mut cursor = by_id.get(&entry_id).map(|(parent, _)| parent.clone());
+                while let Some(id) = cursor {
+                    keep.insert(id.clone());
+                    cursor = by_id.get(&id).map(|(parent, _)| parent.clone());
+                }
+                out_lines.extend(
+                    body.iter()
+                        .filter(|(_, v)| v.get("id").and_then(|x| x.as_str()).is_some_and(|id| keep.contains(id)))
+                        .map(|(line, _)| (*line).to_owned()),
+                );
+            }
+        }
+        if out_lines.is_empty() {
+            return Err("fork 截断后没有剩余内容".into());
+        }
+        // The header's session id must be unique: mint a new uuid for the copy.
+        let new_pi_session_id = Uuid::new_v4();
+        if let Some(first) = out_lines.first_mut()
+            && let Ok(mut header) = serde_json::from_str::<serde_json::Value>(first)
+            && header.get("type").and_then(|t| t.as_str()) == Some("session")
+        {
+            header["id"] = serde_json::Value::String(new_pi_session_id.to_string());
+            *first = serde_json::to_string(&header).map_err(|e| e.to_string())?;
+        }
+
+        let dest = self.config.session_dir.join(format!(
+            "{}_{}.jsonl",
+            chrono_like_timestamp(),
+            new_pi_session_id
+        ));
+        std::fs::write(&dest, out_lines.join("
+") + "
+").map_err(|e| format!("write {}: {e}", dest.display()))?;
+
+        let parent_meta = self.meta.lock().map(|m| m.clone()).map_err(|_| "meta poisoned")?;
+        let meta = SessionMeta {
+            id: wanted_id.to_owned(),
+            title: format!("{}（分支）", parent_meta.title),
+            directory: parent_meta.directory.clone(),
+            project_id: String::new(),
+            agent: parent_meta.agent.clone(),
+            created_ms: now_ms(),
+            model: parent_meta.model.clone(),
+            revert_point: None,
+        };
+        let _ = &parent_meta;
+        let session = Arc::new(Session::new(meta.clone(), self.config.clone(), None, Some(dest.clone())));
+        session.set_registry(Arc::downgrade(registry));
+        if let Some(path) = session.pi_session_path() {
+            session.rebuild_mirror_from_pi_file(&path);
+        }
+        registry
+            .sessions
+            .lock()
+            .map_err(|_| "registry poisoned")?
+            .insert(meta.id.clone(), session.clone());
+        registry.persist();
+        Ok((session, dest))
+    }
+
+    /// Rebuilds the transcript mirror from the pi session JSONL (`session-format.md`): entries
+    /// are a tree; our sessions are linear, so file order is branch order.
+    pub fn rebuild_mirror_from_pi_file(&self, path: &Path) -> bool {
+        let Ok(text) = std::fs::read_to_string(path) else { return false };
+        let Ok(mut mirror) = self.mirror.lock() else { return false };
+        let mut model: Option<(String, String)> = None;
+        let mut tools: HashMap<String, usize> = HashMap::new(); // callId → assistant msg index
+        let mut assistant_idx: Vec<usize> = Vec::new();
+        let mut last_timestamp: i64 = 0;
+        for line in text.lines() {
+            let Ok(entry) = serde_json::from_str::<serde_json::Value>(line) else { continue };
+            match entry.get("type").and_then(|t| t.as_str()).unwrap_or("") {
+                "model_change" => {
+                    let provider = entry.get("provider").and_then(|v| v.as_str()).unwrap_or("");
+                    let id = entry.get("modelId").and_then(|v| v.as_str()).unwrap_or("");
+                    if !provider.is_empty() && !id.is_empty() {
+                        model = Some((provider.to_owned(), id.to_owned()));
+                    }
+                }
+                "message" => {
+                    let Some(message) = entry.get("message") else { continue };
+                    let role = message.get("role").and_then(|v| v.as_str()).unwrap_or("");
+                    let entry_id = entry.get("id").and_then(|v| v.as_str()).unwrap_or("");
+                    // pi stamps ISO strings; parse them (else keep entries strictly ordered
+                    // by nudging one millisecond past the previous entry).
+                    let mut timestamp = entry.get("timestamp").and_then(iso_to_ms).unwrap_or(-1);
+                    if timestamp <= last_timestamp {
+                        timestamp = last_timestamp + 1;
+                    }
+                    last_timestamp = timestamp;
+                    match role {
+                        "user" => {
+                            let text = message
+                                .get("content")
+                                .and_then(|c| c.as_array())
+                                .map(|blocks| {
+                                    blocks.iter().filter_map(|b| b.get("text").and_then(|t| t.as_str())).collect::<Vec<_>>().join("")
+                                })
+                                .unwrap_or_default();
+                            mirror.messages.push(serde_json::json!({
+                                "id": format!("msg_{entry_id}"),
+                                "type": "user",
+                                "text": text,
+                                "time": { "created": timestamp },
+                            }));
+                        }
+                        "assistant" => {
+                            let mut content = Vec::new();
+                            if let Some(blocks) = message.get("content").and_then(|c| c.as_array()) {
+                                for block in blocks {
+                                    match block.get("type").and_then(|t| t.as_str()).unwrap_or("") {
+                                        "text" => content.push(serde_json::json!({ "type": "text", "text": block.get("text").and_then(|t| t.as_str()).unwrap_or("") })),
+                                        "thinking" => content.push(serde_json::json!({
+                                            "type": "reasoning",
+                                            "text": block.get("text").and_then(|t| t.as_str()).unwrap_or(""),
+                                            "time": { "created": timestamp, "completed": timestamp },
+                                        })),
+                                        "toolCall" => {
+                                            let call_id = block.get("id").and_then(|v| v.as_str()).unwrap_or("");
+                                            let part = serde_json::json!({
+                                                "type": "tool",
+                                                "id": call_id,
+                                                "name": block.get("name").and_then(|v| v.as_str()).unwrap_or(""),
+                                                "state": { "status": "running", "input": block.get("arguments").cloned().unwrap_or(serde_json::json!({})), "metadata": {} },
+                                            });
+                                            if !call_id.is_empty() {
+                                                tools.insert(call_id.to_owned(), mirror.messages.len());
+                                            }
+                                            content.push(part);
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                            }
+                            let error = if message.get("stopReason").and_then(|v| v.as_str()) == Some("error") {
+                                serde_json::json!({ "message": message.get("errorMessage").and_then(|v| v.as_str()).unwrap_or("the step failed") })
+                            } else {
+                                serde_json::Value::Null
+                            };
+                            let usage = message.get("usage").filter(|u| u.is_object()).cloned().unwrap_or(serde_json::Value::Null);
+                            let model_json = match &model {
+                                Some((p, i)) => serde_json::json!({ "providerID": p, "id": i }),
+                                None => serde_json::Value::Null,
+                            };
+                            mirror.messages.push(serde_json::json!({
+                                "id": format!("msg_{entry_id}"),
+                                "type": "assistant",
+                                "content": content,
+                                "model": model_json,
+                                "time": { "created": timestamp, "completed": timestamp },
+                                "cost": usage.pointer("/cost/total").cloned().unwrap_or(serde_json::json!(0.0)),
+                                "tokens": opencode_tokens(&usage),
+                                "error": error,
+                            }));
+                            assistant_idx.push(mirror.messages.len() - 1);
+                        }
+                        "toolResult" => {
+                            // Attach to the tool part of the assistant message that asked.
+                            let call_id = message.get("toolCallId").and_then(|v| v.as_str()).unwrap_or("");
+                            let output = message
+                                .get("content")
+                                .and_then(|c| c.as_array())
+                                .map(|blocks| {
+                                    blocks.iter().filter_map(|b| b.get("text").and_then(|t| t.as_str())).collect::<Vec<_>>().join("\n")
+                                })
+                                .unwrap_or_default();
+                            let is_error = message.get("isError").and_then(|v| v.as_bool()).unwrap_or(false);
+                            if let Some(&msg_idx) = tools.get(call_id)
+                                && let Some(assistant) = mirror.messages.get_mut(msg_idx)
+                                && let Some(parts) = assistant.get_mut("content").and_then(|c| c.as_array_mut())
+                            {
+                                for part in parts.iter_mut() {
+                                    if part.get("type").and_then(|t| t.as_str()) == Some("tool")
+                                        && part.get("id").and_then(|i| i.as_str()) == Some(call_id)
+                                    {
+                                        part["state"]["status"] = serde_json::Value::String(if is_error { "error".into() } else { "completed".into() });
+                                        part["state"]["metadata"] = serde_json::json!({ "output": output });
+                                    }
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                _ => {}
+            }
+        }
+        let _ = assistant_idx;
+        if let Some((provider, id)) = model {
+            self.set_model(&provider, &id);
+        }
+        !mirror.messages.is_empty()
+    }
+}
+
+/// `<session_dir>/*_<uuid>.jsonl` for a pi session id.
+fn find_session_file(session_dir: &Path, session_id: &str) -> Option<PathBuf> {
+    std::fs::read_dir(session_dir).ok()?.flatten().find_map(|entry| {
+        let name = entry.file_name().to_string_lossy().to_string();
+        name.ends_with(&format!("_{session_id}.jsonl")).then(|| entry.path())
+    })
+}
+
+/// The desktop's tool-result `content` array from a pi result: text blocks pass through, and
+/// pi's `{type:"image", data, mimeType}` blocks become `{type:"file", mime, name, data}` so
+/// `parse_attachments` picks them up as image previews (the desktop filters non-"file" types).
+fn content_of(value: Option<&serde_json::Value>) -> serde_json::Value {
+    let Some(value) = value else { return serde_json::json!([]) };
+    let Some(blocks) = value.get("content").and_then(|c| c.as_array()) else {
+        return serde_json::json!([]);
+    };
+    let mut out = Vec::new();
+    let mut image_n = 0;
+    for block in blocks {
+        match block.get("type").and_then(|t| t.as_str()) {
+            Some("text") => {
+                if let Some(text) = block.get("text").and_then(|t| t.as_str()) {
+                    out.push(serde_json::json!({ "type": "text", "text": text }));
+                }
+            }
+            Some("image") => {
+                let Some(data) = block.get("data").and_then(|d| d.as_str()) else { continue };
+                let mime = block.get("mimeType").and_then(|m| m.as_str()).unwrap_or("image/png");
+                let ext = mime.rsplit('/').next().unwrap_or("png");
+                image_n += 1;
+                out.push(serde_json::json!({
+                    "type": "file",
+                    "mime": mime,
+                    "name": format!("image-{image_n}.{ext}"),
+                    "data": data,
+                }));
+            }
+            _ => {}
+        }
+    }
+    serde_json::Value::Array(out)
+}
+
+/// First text of a pi result/partial block list.
+fn text_of(value: Option<&serde_json::Value>) -> String {
+    let Some(value) = value else { return String::new() };
+    let mut out = String::new();
+    if let Some(content) = value.get("content").and_then(|c| c.as_array()) {
+        for block in content {
+            if block.get("type").and_then(|t| t.as_str()) == Some("text")
+                && let Some(text) = block.get("text").and_then(|t| t.as_str())
+            {
+                if !out.is_empty() {
+                    out.push('\n');
+                }
+                out.push_str(text);
+            }
+        }
+    }
+    out
+}

@@ -28,6 +28,12 @@ impl Hub {
         let _ = self.tx.send(serde_json::json!({ "type": ty, "data": data }));
     }
 
+    /// Publish with a top-level record `id` (execution events: the desktop copies it for dedup,
+    /// and `notice.rs apply_idle` reads `data.eventID` to mint the idle marker).
+    pub fn publish_with_id(&self, ty: &str, data: serde_json::Value, id: String) {
+        let _ = self.tx.send(serde_json::json!({ "type": ty, "id": id, "data": data }));
+    }
+
     /// The per-connection handshake record (`server.connected`), ready to serialize.
     pub fn handshake(&self) -> serde_json::Value {
         serde_json::json!({

@@ -152,6 +152,28 @@ def main():
     check("/api/location directory+project.directory",
           status == 200 and loc.get("directory") and loc.get("project", {}).get("directory"))
 
+    # --- tokens 形状（Tokens::parse 读嵌套 cache.read/cache.write） -----------------
+    status, _, body = request(f"{base}/api/session", password=pw)
+    sessions = json.loads(body) if status == 200 else []
+    checked = False
+    for sess in sessions[:3]:
+        status, _, body = request(f"{base}/api/session/{sess['id']}/message", password=pw)
+        if status != 200:
+            continue
+        for m in json.loads(body).get("data", []):
+            if m.get("type") == "assistant":
+                tokens = m.get("tokens") or {}
+                check("assistant tokens 是 opencode 形状（嵌套 cache.read/cache.write）",
+                      isinstance(tokens.get("cache"), dict) and "read" in tokens["cache"] and "write" in tokens["cache"],
+                      repr(tokens)[:120])
+                check("assistant tokens 有 reasoning 键", "reasoning" in tokens, repr(tokens)[:80])
+                checked = True
+                break
+        if checked:
+            break
+    if not checked:
+        check("tokens 形状检查（需要至少一个带 assistant 消息的会话）", False, "no assistant message found")
+
     # --- 6/7. sessions ------------------------------------------------------------
     status, _, body = request(f"{base}/api/session?limit=120", password=pw)
     sessions = json.loads(body) if status == 200 else None

@@ -1,9 +1,10 @@
 //! Shared server state and the CLI configuration.
 
 use std::path::PathBuf;
+use std::sync::Arc;
 
-use crate::hub::Hub;
 use crate::project::ProjectInfo;
+use crate::session::Registry;
 
 /// Everything a request handler needs. Cheap to clone behind `Arc`.
 #[derive(Clone)]
@@ -17,16 +18,54 @@ pub struct AppState {
     /// Scratch space for uploads/media (`/api/info`'s `paths.tmp`).
     pub tmp_dir: PathBuf,
     pub hostname: Option<String>,
-    /// The one project M0 exposes (the bridge's `--project`, else its working directory).
+    /// The one project the bridge exposes (`--project`, else the working directory).
     pub project: ProjectInfo,
-    pub hub: Hub,
+    /// Session registry: pi children, event translation, SSE hub.
+    pub registry: Arc<Registry>,
+    /// Flips true at shutdown so SSE streams end at once (a hanging stream would keep
+    /// `with_graceful_shutdown` waiting forever and the `service.json` restore never runs).
+    pub shutdown: tokio::sync::watch::Receiver<bool>,
+    /// The permission approval loop (pending asks, always-allow memory).
+    pub permissions: crate::permissions::PermissionHub,
+    /// Persistent PTYs: the desktop's terminal panel.
+    pub pty: crate::pty::PtyManager,
+    /// One-shot: the next `/api/info` answers 503. Reserved for a future planned-reconnect
+    /// nudge (the session-delete health-cycle experiment was removed: it raced event delivery).
+    #[allow(dead_code)]
+    pub info_degraded_once: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Bumped to close every SSE stream at once. Reserved alongside `info_degraded_once`.
+    #[allow(dead_code)]
+    pub sse_epoch_tx: tokio::sync::watch::Sender<u64>,
+    #[allow(dead_code)]
+    pub sse_epoch_rx: tokio::sync::watch::Receiver<u64>,
     /// The CLI options, carried for discovery (`state_dir`) and later milestones.
     pub config: BridgeConfig,
 }
 
 impl AppState {
-    pub fn new(cfg: BridgeConfig, port: u16, tmp_dir: PathBuf, project: ProjectInfo, password: String) -> Self {
+    #[allow(clippy::too_many_arguments)] // CLI-shaped construction; a config struct would just mirror the fields
+    pub fn new(cfg: BridgeConfig, port: u16, tmp_dir: PathBuf, project: ProjectInfo, password: String, pi_bin: String, session_dir: PathBuf, shutdown: tokio::sync::watch::Receiver<bool>) -> Self {
         let tmp_dir = cfg.tmp_dir.clone().unwrap_or(tmp_dir);
+        let cwd = PathBuf::from(project.directory.clone());
+        let sse_epoch = tokio::sync::watch::channel(0u64);
+        let callback_password = password.clone();
+        let callback_url = format!("http://127.0.0.1:{port}");
+        let safe_tools = cfg.safe_tools.clone().unwrap_or_else(|| "read,grep,glob,ls,find,todo".into());
+        let approval_extension = cfg.approval_extension.clone();
+        fn resolve_approval(no: bool, path: Option<PathBuf>) -> Option<PathBuf> {
+            if no {
+                return None;
+            }
+            // pi children resolve `-e` against THEIR cwd (the project dir), so hand them an
+            // absolute path.
+            match path {
+                Some(p) => std::path::absolute(p).ok(),
+                None => {
+                    let default = PathBuf::from("extension/pi-bridge-approval.js");
+                    default.exists().then(|| std::path::absolute(&default).ok()).flatten()
+                }
+            }
+        }
         AppState {
             password,
             port,
@@ -34,13 +73,36 @@ impl AppState {
             tmp_dir,
             hostname: hostname(),
             project,
-            hub: Hub::new(),
+            registry: Registry::new(
+                crate::hub::Hub::new(),
+                pi_bin,
+                cwd,
+                session_dir,
+                resolve_approval(cfg.no_approval, approval_extension),
+                callback_url,
+                callback_password,
+                safe_tools,
+            ),
+            shutdown,
+            permissions: crate::permissions::PermissionHub::default(),
+            pty: crate::pty::PtyManager::default(),
+            info_degraded_once: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            sse_epoch_tx: sse_epoch.0,
+            sse_epoch_rx: sse_epoch.1,
             config: cfg,
         }
     }
 
     pub fn base_url(&self) -> String {
         format!("http://127.0.0.1:{}", self.port)
+    }
+
+    /// The one version string everywhere: `/api/info`'s `version` AND the `service.json`
+    /// registration's `version`. The desktop's adoption probe
+    /// (`sidecar/service.rs probe_result`) requires them to match exactly — any mismatch
+    /// makes it spawn its own server instead of adopting us.
+    pub fn info_version(&self) -> String {
+        format!("pi-bridge/{}", self.version)
     }
 }
 
@@ -59,6 +121,20 @@ pub struct BridgeConfig {
     pub state_dir: Option<PathBuf>,
     /// Override the tmp dir reported via `/api/info` (tests).
     pub tmp_dir: Option<PathBuf>,
+    /// pi binary (default: `PI_BRIDGE_PI_BIN` env, else `pi` on PATH).
+    pub pi_bin: Option<String>,
+    /// Model named first in `/api/model` and as `/api/config`'s configured model
+    /// (`provider/model`; default: `PI_BRIDGE_DEFAULT_MODEL` env).
+    pub default_model: Option<String>,
+    /// Approval extension injected into pi children (`-e`; default
+    /// `extension/pi-bridge-approval.js` beside the bridge; `--no-approval` disables).
+    pub approval_extension: Option<PathBuf>,
+    /// Tools that never need approval (default "read,grep,glob,ls,find,todo").
+    pub safe_tools: Option<String>,
+    /// `--no-approval`: run children without the permission approval extension.
+    pub no_approval: bool,
+    /// Where pi children persist their session files (default: `<XDG state>/pi-bridge/sessions`).
+    pub session_dir: Option<PathBuf>,
 }
 
 impl BridgeConfig {
@@ -91,6 +167,12 @@ impl BridgeConfig {
                 }
                 "--state-dir" => cfg.state_dir = Some(PathBuf::from(value("--state-dir")?)),
                 "--tmp-dir" => cfg.tmp_dir = Some(PathBuf::from(value("--tmp-dir")?)),
+                "--pi-bin" => cfg.pi_bin = Some(value("--pi-bin")?),
+                "--default-model" => cfg.default_model = Some(value("--default-model")?),
+                "--approval-extension" => cfg.approval_extension = Some(PathBuf::from(value("--approval-extension")?)),
+                "--safe-tools" => cfg.safe_tools = Some(value("--safe-tools")?),
+                "--no-approval" => cfg.no_approval = true,
+                "--session-dir" => cfg.session_dir = Some(PathBuf::from(value("--session-dir")?)),
                 "--no-register" => cfg.register = false,
                 "-h" | "--help" => {
                     print_help();
@@ -118,6 +200,12 @@ OPTIONS:
   --no-register     Do not write the opencode `service.json` registration.
   --state-dir <DIR> Override the XDG state dir for `service.json` (tests).
   --tmp-dir <DIR>   Override the tmp dir reported by `/api/info` (tests).
+  --pi-bin <PATH>   pi binary (default: $PI_BRIDGE_PI_BIN, else `pi`).
+  --default-model <P/M>  Model pinned first in the pickers (default: $PI_BRIDGE_DEFAULT_MODEL).
+  --approval-extension <PATH>  Approval extension for pi children.
+  --safe-tools <LIST>    Tools never needing approval (default read,grep,glob,ls,find,todo).
+  --no-approval          Disable the permission approval flow entirely.
+  --session-dir <DIR> Where pi children store session files.
   -h, --help        This help.
 
 STDOUT carries one machine-readable line:
@@ -147,6 +235,15 @@ pub fn generate_password() -> String {
         uuid::Uuid::new_v4().simple(),
         uuid::Uuid::new_v4().simple()
     )
+}
+
+/// Default pi-session storage: `<XDG_STATE_HOME>/pi-bridge/sessions` (else `~/.local/state/…`).
+pub fn default_session_dir() -> PathBuf {
+    let base = match std::env::var("XDG_STATE_HOME") {
+        Ok(v) if !v.is_empty() => PathBuf::from(v),
+        _ => std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/")).join(".local").join("state"),
+    };
+    base.join("pi-bridge").join("sessions")
 }
 
 pub fn now_secs() -> u64 {

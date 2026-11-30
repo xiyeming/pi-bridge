@@ -78,7 +78,7 @@ pub fn register(state: &AppState) -> Result<RegistrationGuard, String> {
 
     let record = json!({
         "id": uuid::Uuid::new_v4(),
-        "version": format!("pi-bridge-{}", state.version),
+        "version": state.info_version(),
         "url": state.base_url(),
         "pid": std::process::id(),
         "password": state.password,
@@ -87,6 +87,61 @@ pub fn register(state: &AppState) -> Result<RegistrationGuard, String> {
     std::fs::write(&path, body).map_err(|e| format!("cannot write {}: {e}", path.display()))?;
 
     Ok(RegistrationGuard { path, backup: backup_path, ours: true })
+}
+
+/// Re-asserts the registration every few seconds while the bridge runs: the desktop spawns its
+/// own `opencode serve` the moment a probe fails (bridge restarts, say), and that server
+/// overwrites `service.json` — after which the desktop flip-flops between the two servers and
+/// refetches everything on each flip. While WE are alive, the registration is ours.
+pub fn keep_registered(state: &AppState, mut stop: tokio::sync::watch::Receiver<bool>) {
+    let expected_url = state.base_url();
+    let path = registration_path(state);
+    let version = state.version.to_owned();
+    let password = state.password.clone();
+    let pid = std::process::id();
+    tokio::spawn(async move {
+        let state_owned = RegisteredIdentity { url: expected_url.clone(), version, password, pid };
+        let expected_url = expected_url.clone();
+        let mut tick = tokio::time::interval(std::time::Duration::from_secs(5));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tokio::select! {
+                _ = tick.tick() => {},
+                _ = stop.changed() => return,
+            }
+            let ours = std::fs::read_to_string(&path)
+                .ok()
+                .and_then(|current| serde_json::from_str::<serde_json::Value>(&current).ok())
+                .and_then(|v| v.get("url").and_then(|u| u.as_str()).map(|u| u == expected_url))
+                .unwrap_or(false);
+            if !ours {
+                let _ = std::fs::write(&path, registration_body(&state_owned));
+                eprintln!(
+                    "pi-bridge: re-asserted registration (another server had claimed {})",
+                    path.display()
+                );
+            }
+        }
+    });
+}
+
+fn registration_body(state: &RegisteredIdentity) -> String {
+    serde_json::json!({
+        "id": uuid::Uuid::new_v4(),
+        "version": format!("pi-bridge-{}", state.version),
+        "url": state.url,
+        "pid": state.pid,
+        "password": state.password,
+    })
+    .to_string()
+}
+
+/// The identity `keep_registered` re-writes, owned so it can live in the spawned task.
+struct RegisteredIdentity {
+    url: String,
+    version: String,
+    password: String,
+    pid: u32,
 }
 
 /// When the existing registration names a process that is still running, return its pid.

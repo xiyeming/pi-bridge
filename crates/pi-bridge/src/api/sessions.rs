@@ -1,0 +1,529 @@
+//! Session REST endpoints: create/list/read/prompt/interrupt, backed by the pi registry.
+
+use std::sync::Arc;
+
+use axum::{
+    extract::{Path, State},
+    http::StatusCode,
+    response::{IntoResponse, Response},
+    Json,
+};
+use serde_json::{json, Value};
+
+use crate::session::SessionMeta;
+use crate::state::AppState;
+
+/// `POST /api/session` — body `{id, location:{directory}, agent?, model?}` from
+/// `create_session_as` (client.rs:510): the desktop mints the session id itself and immediately
+/// prompts `/api/session/{that-id}/prompt`, so we must adopt its id, not mint one.
+pub async fn create_session(State(state): State<Arc<AppState>>, body: Json<Value>) -> Response {
+    let wanted_id = body.get("id").and_then(|v| v.as_str()).filter(|s| !s.is_empty());
+    let directory = body
+        .pointer("/location/directory")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&state.project.directory)
+        .to_owned();
+    let agent = body.get("agent").and_then(|v| v.as_str()).filter(|s| !s.is_empty()).unwrap_or("build").to_owned();
+    match state.registry.create_session(wanted_id, &directory, &agent) {
+        Ok(session) => {
+            let Ok(meta) = session.meta.lock().map(|m| m.clone()) else {
+                return api_error(StatusCode::INTERNAL_SERVER_ERROR, "session meta poisoned");
+            };
+            // Root-session birth notice (the desktop's `apply_created` only tracks children).
+            state.registry.hub.publish(
+                "session.created",
+                json!({
+                    "sessionID": meta.id,
+                    "projectID": state.project.id,
+                    "title": meta.title,
+                    "time": { "created": meta.created_ms },
+                }),
+            );
+            (StatusCode::OK, Json(session_json(&state, &meta))).into_response()
+        }
+        Err(e) => api_error(StatusCode::INTERNAL_SERVER_ERROR, &e),
+    }
+}
+
+/// `DELETE /api/session/{id}` — the desktop rolls a failed start back with this, and the
+/// session menu deletes with it. Broadcasts `session.deleted` — WITHOUT it the desktop never
+/// removes the entry from its list (it only re-fetches on reconnect).
+pub async fn delete_session(State(state): State<Arc<AppState>>, Path(id): Path<String>) -> Response {
+    let existed = state.registry.session(&id).is_some();
+    match state.registry.remove_session(&id) {
+        Ok(()) => {
+            if existed {
+                state.registry.hub.publish("session.deleted", json!({ "sessionID": id }));
+                // `session.deleted` alone does NOT make the desktop refetch its list (only a
+                // new root session does — `recent_page.rs reloads_on`), and its own Hide only
+                // covers the deleting window. Nudge the reload with a `session.created` for a
+                // session that STILL exists (`apply_created` updates nothing for it — no
+                // parent — but the 250ms-later refetch returns the list without the deleted
+                // one, and `sessions_listed` replaces the list wholesale).
+                let survivor = state.registry.list().into_iter().next().map(|m| m.id);
+                if let Some(survivor) = survivor {
+                    state.registry.hub.publish(
+                        "session.created",
+                        json!({
+                            "sessionID": survivor,
+                            "projectID": state.project.id,
+                            "time": { "created": crate::state::now_secs() },
+                        }),
+                    );
+                }
+                // NOTE: the desktop's selected-project session cache (`home_project_sessions`)
+                // is invalidated by the PI-PATCH in its session.deleted handler — no bridge
+                // event or health-cycle nudge can reach it (a one-shot /api/info 503 + SSE
+                // close raced the event delivery and was removed).
+            }
+            (StatusCode::OK, Json(json!({}))).into_response()
+        }
+        Err(e) => api_error(StatusCode::NOT_FOUND, &e),
+    }
+}
+
+pub async fn list_sessions(State(state): State<Arc<AppState>>) -> Json<Value> {
+    let sessions = state.registry.list();
+    Json(Value::Array(sessions.iter().map(|m| session_json(&state, m)).collect()))
+}
+
+pub async fn get_session(State(state): State<Arc<AppState>>, Path(id): Path<String>) -> Response {
+    match state.registry.session(&id) {
+        Some(session) => match session.meta.lock().map(|m| m.clone()) {
+            Ok(meta) => (StatusCode::OK, Json(session_json(&state, &meta))).into_response(),
+            Err(_) => api_error(StatusCode::INTERNAL_SERVER_ERROR, "session meta poisoned"),
+        },
+        None => api_error(StatusCode::NOT_FOUND, "no such session"),
+    }
+}
+
+/// Transcript page. The desktop asks `?limit=…&order=desc`; the answer MUST be
+/// `{"data": [...]}` — `parse_messages` reads only `v["data"]` (a bare array parses as an
+/// empty page, which is exactly the "session opens blank" bug). Newest first inside `data`.
+pub async fn session_messages(State(state): State<Arc<AppState>>, Path(id): Path<String>) -> Response {
+    match state.registry.session(&id) {
+        Some(session) => match session.mirror.lock() {
+            Ok(mirror) => {
+                let mut messages = mirror.messages.clone();
+                messages.reverse();
+                (StatusCode::OK, Json(json!({ "data": messages }))).into_response()
+            }
+            Err(_) => api_error(StatusCode::INTERNAL_SERVER_ERROR, "mirror poisoned"),
+        },
+        None => api_error(StatusCode::NOT_FOUND, "no such session"),
+    }
+}
+
+/// `POST /api/session/{id}/prompt` — body `{text, …}` from `crates/opencode-kit/src/prompt.rs`.
+/// The user bubble is minted here (pi echoes its user message without an id) and pi's own
+/// echo is ignored by the translator.
+pub async fn submit_prompt(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    body: Json<Value>,
+) -> Response {
+    let Some(session) = state.registry.session(&id) else {
+        return api_error(StatusCode::NOT_FOUND, "no such session");
+    };
+    let Some(text) = body.get("text").and_then(|t| t.as_str()) else {
+        return api_error(StatusCode::UNPROCESSABLE_ENTITY, "prompt needs `text`");
+    };
+
+    // The prompt body carries the desktop's message id (`prompt.rs:151`) and the response must
+    // name the same id (`client.rs:362`), or the send counts as failed and the desktop retries —
+    // minting a fresh bubble every time. Adopt the given id; mint only when absent.
+    let message_id = body
+        .get("id")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| crate::session::new_id_pub("msg_"));
+    if session.push_user_message(&message_id, text) {
+        session.set_title_if_new(text);
+        state.registry.persist();
+        state.registry.hub.publish(
+            "session.user.message",
+            json!({
+                "sessionID": id,
+                "messageID": message_id,
+                "text": text,
+                "time": { "created": session.created_ms() },
+            }),
+        );
+    }
+
+    // The desktop pins the model with the prompt (`model: {providerID, modelID}` in the body,
+    // `crates/opencode-kit/src/prompt.rs`): apply it before prompting.
+    if let Some(model) = body.get("model").filter(|m| m.is_object()) {
+        let provider = model.get("providerID").and_then(|v| v.as_str()).unwrap_or("");
+        let model_id = model.get("modelID").and_then(|v| v.as_str()).unwrap_or("");
+        if !provider.is_empty() && !model_id.is_empty()
+            && let Ok(pi) = session.ensure_live().await
+            && let Err(e) = pi
+                .request(serde_json::json!({ "type": "set_model", "provider": provider, "modelId": model_id }))
+                .await
+        {
+            eprintln!("pi-bridge: set_model({provider}/{model_id}) failed: {e}");
+        } else {
+            session.set_model(provider, model_id);
+        }
+    }
+
+    let Ok(pi) = session.ensure_live().await else {
+        eprintln!("pi-bridge: prompt ensure_live failed for {id}");
+        return api_error(StatusCode::BAD_GATEWAY, "could not start the pi agent");
+    };
+    match pi
+        .request_with_timeout(serde_json::json!({ "type": "prompt", "message": text }), std::time::Duration::from_secs(60))
+        .await
+    {
+        Ok(resp) if resp.success => {
+            let _ = &resp;
+            (StatusCode::OK, Json(json!({ "data": { "id": message_id } }))).into_response()
+        }
+        // pi is mid-run: opencode queues prompts, so re-send as steering (pi's queue semantics)
+        // instead of failing — the desktop treats a rejected send as lost and retries forever.
+        Ok(resp) if resp.error.as_deref().map(|e| e.contains("already processing")).unwrap_or(false) => {
+            match pi
+                .request(serde_json::json!({ "type": "prompt", "message": text, "streamingBehavior": "steer" }))
+                .await
+            {
+                Ok(resp2) if resp2.success => {
+                    (StatusCode::OK, Json(json!({ "data": { "id": message_id } }))).into_response()
+                }
+                Ok(resp2) => api_error(
+                    StatusCode::BAD_REQUEST,
+                    format!("pi rejected the prompt: {}", resp2.error.unwrap_or_else(|| "unknown".into())),
+                ),
+                Err(e) => api_error(StatusCode::BAD_GATEWAY, &e),
+            }
+        }
+        Ok(resp) => api_error(
+            StatusCode::BAD_REQUEST,
+            format!("pi rejected the prompt: {}", resp.error.unwrap_or_else(|| "unknown".into())),
+        ),
+        Err(e) => api_error(StatusCode::BAD_GATEWAY, &e),
+    }
+}
+
+/// `POST /api/session/{id}/view` — body `{"idle": …}`; marks the session read. The desktop
+/// retries this until it succeeds while opening the page, so a 404 here means the session
+/// never opens.
+pub async fn mark_viewed(State(state): State<Arc<AppState>>, Path(id): Path<String>) -> Response {
+    if state.registry.session(&id).is_none() {
+        return api_error(StatusCode::NOT_FOUND, "no such session");
+    }
+    (StatusCode::OK, Json(json!({}))).into_response()
+}
+
+/// `POST /api/session/{id}/fork` — body `{"before": "<messageID>"}`（可缺省=末端复制）。
+/// 返回新会话的 SessionInfo（opencode 语义：新会话持有到边界为止的历史）。
+pub async fn fork_session(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Json(body): Json<Value>,
+) -> Response {
+    let Some(session) = state.registry.session(&id) else {
+        return api_error(StatusCode::NOT_FOUND, "no such session");
+    };
+    let before = body.get("before").and_then(|v| v.as_str()).filter(|s| !s.is_empty());
+    let new_id = format!("ses_fork{}", uuid::Uuid::new_v4().simple());
+    let forked = session.fork_from(&state.registry, &new_id, before);
+    let (forked_session, _path) = match forked {
+        Ok(ok) => ok,
+        Err(message) => return api_error(StatusCode::UNPROCESSABLE_ENTITY, message),
+    };
+    let Ok(meta) = forked_session.meta.lock().map(|m| m.clone()) else {
+        return api_error(StatusCode::INTERNAL_SERVER_ERROR, "session meta poisoned");
+    };
+    state.registry.hub.publish(
+        "session.created",
+        json!({
+            "sessionID": meta.id,
+            "projectID": state.project.id,
+            "title": meta.title,
+            "time": { "created": meta.created_ms },
+        }),
+    );
+    (StatusCode::OK, Json(session_json(&state, &meta))).into_response()
+}
+
+/// `POST /api/session/{id}/command` — body `{name, text, …}` (`command_body`): the desktop's
+/// `/name args` submission. pi runs extension commands / prompt templates / skills through the
+/// `prompt` command with a `/` prefix, so the bridge forwards `/name text` as a prompt.
+pub async fn run_command(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Json(body): Json<Value>,
+) -> Response {
+    let Some(session) = state.registry.session(&id) else {
+        return api_error(StatusCode::NOT_FOUND, "no such session");
+    };
+    let Some(name) = body.get("name").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) else {
+        return api_error(StatusCode::UNPROCESSABLE_ENTITY, "command needs `name`");
+    };
+    let args = body.get("text").and_then(|v| v.as_str()).unwrap_or("");
+    let message = if args.is_empty() { format!("/{name}") } else { format!("/{name} {args}") };
+    let Ok(pi) = session.ensure_live().await else {
+        return api_error(StatusCode::BAD_GATEWAY, "could not start the pi agent");
+    };
+    // Fire-and-forget like compact: an extension command may open dialogs (forms) and block;
+    // its events stream over SSE. `Expect::Command` accepts any 2xx JSON.
+    match pi.send_only(serde_json::json!({ "type": "prompt", "message": message })) {
+        Ok(()) => (StatusCode::OK, Json(json!({}))).into_response(),
+        Err(e) => api_error(StatusCode::BAD_GATEWAY, &e),
+    }
+}
+
+/// `GET /api/session/{id}/form`/// `GET /api/session/{id}/form` — open interactive forms (pi extension-UI dialogs).
+pub async fn list_forms(State(state): State<Arc<AppState>>, Path(id): Path<String>) -> Response {
+    (StatusCode::OK, Json(Value::Array(state.registry.forms.pending_for(&id)))).into_response()
+}
+
+/// `POST /api/session/{id}/form/{form}/reply` — `{"answer": {key: value}}`: maps back to the
+/// pi dialog's `extension_ui_response` and unblocks the child.
+pub async fn reply_form(
+    State(state): State<Arc<AppState>>,
+    Path((id, form)): Path<(String, String)>,
+    Json(body): Json<Value>,
+) -> Response {
+    let Some(answer) = body.get("answer") else {
+        return api_error(StatusCode::UNPROCESSABLE_ENTITY, "form reply needs `answer`");
+    };
+    let Some((session_id, response)) = state.registry.forms.reply(&form, answer) else {
+        return api_error(StatusCode::NOT_FOUND, "no such pending form");
+    };
+    if let Some(session) = state.registry.session(&session_id)
+        && let Some(pi) = session.pi()
+    {
+        let _ = pi.send_only(response);
+    }
+    state.registry.hub.publish("form.replied", json!({ "sessionID": session_id, "id": form }));
+    let _ = id;
+    (StatusCode::OK, Json(json!({}))).into_response()
+}
+
+/// `DELETE /api/session/{id}/form/{form}` — cancel: pi gets `{cancelled: true}`. Unknown forms
+/// still answer 200 + `form.cancelled` so the desktop's local copy clears (bridge restarts
+/// drop the in-memory form while the desktop's dock may still show it).
+pub async fn cancel_form(State(state): State<Arc<AppState>>, Path((id, form)): Path<(String, String)>) -> Response {
+    match state.registry.forms.cancel(&form) {
+        Some((session_id, response)) => {
+            if let Some(session) = state.registry.session(&session_id)
+                && let Some(pi) = session.pi()
+            {
+                let _ = pi.send_only(response);
+            }
+            state.registry.hub.publish("form.cancelled", json!({ "sessionID": session_id, "id": form }));
+        }
+        None => {
+            state.registry.hub.publish("form.cancelled", json!({ "sessionID": id, "id": form }));
+        }
+    }
+    (StatusCode::OK, Json(json!({}))).into_response()
+}
+
+/// `POST /api/session/{id}/revert/stage` — `{"messageID": …}`: 桌面在边界处隐藏之后的消息。
+pub async fn revert_stage(State(state): State<Arc<AppState>>, Path(id): Path<String>, Json(body): Json<Value>) -> Response {
+    let Some(session) = state.registry.session(&id) else {
+        return api_error(StatusCode::NOT_FOUND, "no such session");
+    };
+    let Some(message) = body.get("messageID").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) else {
+        return api_error(StatusCode::UNPROCESSABLE_ENTITY, "revert/stage needs messageID");
+    };
+    session.stage_revert(message);
+    (StatusCode::OK, Json(json!({ "messageID": message }))).into_response()
+}
+
+/// `POST /api/session/{id}/revert/commit` — 真正截断（pi 会话文件 + mirror），并广播
+/// `session.revert.committed {to}` 让桌面同步截断。
+pub async fn revert_commit(State(state): State<Arc<AppState>>, Path(id): Path<String>) -> Response {
+    let Some(session) = state.registry.session(&id) else {
+        return api_error(StatusCode::NOT_FOUND, "no such session");
+    };
+    let boundary = session.revert_point();
+    let Some(boundary) = boundary else {
+        return api_error(StatusCode::UNPROCESSABLE_ENTITY, "no staged revert");
+    };
+    if let Err(message) = session.commit_revert(&boundary) {
+        return api_error(StatusCode::UNPROCESSABLE_ENTITY, &message);
+    }
+    state.registry.hub.publish(
+        "session.revert.committed",
+        json!({ "sessionID": id, "to": boundary }),
+    );
+    let meta = session.meta.lock().map(|m| m.clone());
+    match meta {
+        Ok(meta) => (StatusCode::OK, Json(session_json(&state, &meta))).into_response(),
+        Err(_) => api_error(StatusCode::INTERNAL_SERVER_ERROR, "session meta poisoned"),
+    }
+}
+
+/// `POST /api/session/{id}/revert` — stage + commit 合并（旧式一次性回滚）。
+pub async fn revert_now(State(state): State<Arc<AppState>>, Path(id): Path<String>, Json(body): Json<Value>) -> Response {
+    let Some(session) = state.registry.session(&id) else {
+        return api_error(StatusCode::NOT_FOUND, "no such session");
+    };
+    let Some(message) = body.get("messageID").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) else {
+        return api_error(StatusCode::UNPROCESSABLE_ENTITY, "revert needs messageID");
+    };
+    session.stage_revert(message);
+    revert_commit(State(state), Path(id)).await
+}
+
+/// `DELETE /api/session/{id}/revert` — 撤销 stage：不删任何数据，桌面恢复显示全部消息。
+pub async fn revert_clear(State(state): State<Arc<AppState>>, Path(id): Path<String>) -> Response {
+    let Some(session) = state.registry.session(&id) else {
+        return api_error(StatusCode::NOT_FOUND, "no such session");
+    };
+    session.clear_revert();
+    (StatusCode::OK, Json(json!({}))).into_response()
+}
+
+
+/// `POST /api/session/{id}/compact` — `session.compact`: pi `compact` runs; its
+/// `compaction_*` events translate to `session.compaction.*` on the SSE stream.
+pub async fn compact_session(State(state): State<Arc<AppState>>, Path(id): Path<String>) -> Response {
+    let Some(session) = state.registry.session(&id) else {
+        return api_error(StatusCode::NOT_FOUND, "no such session");
+    };
+    let Ok(pi) = session.ensure_live().await else {
+        return api_error(StatusCode::BAD_GATEWAY, "could not start the pi agent");
+    };
+    // Fire-and-forget: compaction is an LLM run that can take minutes; its progress and result
+    // stream as session.compaction.* events. (Waiting here would 502 long before it finished.)
+    match pi.send_only(serde_json::json!({ "type": "compact" })) {
+        Ok(()) => (StatusCode::OK, Json(json!({}))).into_response(),
+        Err(e) => api_error(StatusCode::BAD_GATEWAY, &e),
+    }
+}
+
+/// `POST /api/session/{id}/model` — body `{"model": {id, providerID, variant?}}`
+/// (`switch_model`, client.rs:438). This is how the desktop applies a picker choice; without
+/// it every prompt runs on pi's own default.
+pub async fn switch_model(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    body: Json<Value>,
+) -> Response {
+    let Some(session) = state.registry.session(&id) else {
+        return api_error(StatusCode::NOT_FOUND, "no such session");
+    };
+    let Some(model) = body.get("model").filter(|m| m.is_object()) else {
+        return api_error(StatusCode::UNPROCESSABLE_ENTITY, "model switch needs `model`");
+    };
+    let provider = model.get("providerID").and_then(|v| v.as_str()).unwrap_or("");
+    let model_id = model.get("id").and_then(|v| v.as_str()).unwrap_or("");
+    if provider.is_empty() || model_id.is_empty() {
+        return api_error(StatusCode::UNPROCESSABLE_ENTITY, "model needs providerID and id");
+    }
+    let Ok(pi) = session.ensure_live().await else {
+        return api_error(StatusCode::BAD_GATEWAY, "could not start the pi agent");
+    };
+    match pi
+        .request(serde_json::json!({ "type": "set_model", "provider": provider, "modelId": model_id }))
+        .await
+    {
+        Ok(resp) if resp.success => {
+            session.set_model(provider, model_id);
+            state.registry.persist();
+            // `apply_selected` routes by `data.sessionID` — without it the desktop never
+            // updates the session's model and the composer falls back to the previous one.
+            // (top-level `id` is copied into `data.eventID` by the client's `event_line`,
+            // which is what the notice renderer dedups on.)
+            let event_id = format!("evt_{}", uuid::Uuid::new_v4().simple());
+            state.registry.hub.publish_with_id(
+                "session.model.selected",
+                json!({
+                    "sessionID": id,
+                    "model": { "id": model_id, "providerID": provider },
+                }),
+                event_id,
+            );
+            (StatusCode::OK, Json(json!({}))).into_response()
+        }
+        Ok(resp) => api_error(
+            StatusCode::BAD_REQUEST,
+            format!("pi rejected set_model: {}", resp.error.unwrap_or_else(|| "unknown".into())),
+        ),
+        Err(e) => api_error(StatusCode::BAD_GATEWAY, &e),
+    }
+}
+
+/// `POST /api/session/{id}/agent` — body `{"agent": …}`. pi has no agent concept; accepted and
+/// recorded so the session page shows what the toolbar picked.
+pub async fn switch_agent(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    body: Json<Value>,
+) -> Response {
+    let Some(session) = state.registry.session(&id) else {
+        return api_error(StatusCode::NOT_FOUND, "no such session");
+    };
+    if let Some(agent) = body.get("agent").and_then(|v| v.as_str())
+        && let Ok(mut meta) = session.meta.lock()
+    {
+        meta.agent = agent.to_owned();
+    }
+    (StatusCode::OK, Json(json!({}))).into_response()
+}
+
+/// `POST /api/session/{id}/interrupt` → pi `abort`; the aborted `agent_settled` becomes
+/// `session.execution.interrupted` on the SSE stream. On a COLD session (no live child) there
+/// is nothing to abort — but a dangling trailing user message (a prompt whose run died with
+/// the old bridge) is what keeps the timeline showing "working": take the prompt back, like
+/// opencode's stop does, so the session unsticks.
+pub async fn interrupt_session(State(state): State<Arc<AppState>>, Path(id): Path<String>) -> Response {
+    let Some(session) = state.registry.session(&id) else {
+        return api_error(StatusCode::NOT_FOUND, "no such session");
+    };
+    if session.pi().is_none() {
+        // Cold: roll back a dangling prompt, if any.
+        if session.take_back_dangling_prompt() {
+            state.registry.hub.publish(
+                "session.execution.interrupted",
+                json!({ "sessionID": id, "reason": "aborted" }),
+            );
+        }
+        return (StatusCode::OK, Json(json!({}))).into_response();
+    }
+    let Ok(pi) = session.ensure_live().await else {
+        return api_error(StatusCode::BAD_GATEWAY, "could not start the pi agent");
+    };
+    match pi.request(serde_json::json!({ "type": "abort" })).await {
+        Ok(_) => (StatusCode::OK, Json(json!({}))).into_response(),
+        Err(e) => api_error(StatusCode::BAD_GATEWAY, &e),
+    }
+}
+
+/// `SessionInfo::parse` shape.
+fn session_json(state: &AppState, meta: &SessionMeta) -> Value {
+    // `SessionInfo.model` parses via `ModelRef::parse`: keys are `id`/`providerID`/`variant`
+    // (NOT `modelID` — that key made every session report no model, so the composer fell back
+    // to the configured default instead of the session's last-used one).
+    let model = meta
+        .model
+        .as_ref()
+        .map(|(provider, id)| json!({ "id": id, "providerID": provider, "variant": "" }))
+        .unwrap_or(Value::Null);
+    json!({
+        "id": meta.id,
+        "projectID": state.project.id,
+        "title": meta.title,
+        "location": { "directory": meta.directory },
+        "agent": meta.agent,
+        "model": model,
+        "cost": 0.0,
+        "revert": meta.revert_point.as_ref().map(|m| json!({ "messageID": m })).unwrap_or(Value::Null),
+        "time": {
+            "created": meta.created_ms,
+            "updated": meta.created_ms,
+            "idle": meta.created_ms,
+        },
+    })
+}
+
+fn api_error(status: StatusCode, message: impl std::fmt::Display) -> Response {
+    (status, Json(json!({ "error": message.to_string() }))).into_response()
+}

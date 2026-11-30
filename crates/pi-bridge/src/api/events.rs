@@ -24,8 +24,10 @@ use crate::state::AppState;
 pub async fn events(
     State(state): State<Arc<AppState>>,
 ) -> Sse<impl Stream<Item = Result<SseEvent, Infallible>>> {
-    let handshake = serde_json::to_string(&state.hub.handshake()).unwrap_or_default();
-    let records = state.hub.subscribe();
+    let handshake = serde_json::to_string(&state.registry.hub.handshake()).unwrap_or_default();
+    let records = state.registry.hub.subscribe();
+    let mut shutdown = state.shutdown.clone();
+    let mut sse_epoch = state.sse_epoch_rx.clone();
 
     let stream = futures::stream::once(async move { handshake_event(handshake) }).chain(
         records.filter_map(|item| async move {
@@ -35,7 +37,15 @@ pub async fn events(
                 Err(_lagged) => None,
             }
         }),
-    );
+    )
+    .take_until(async move {
+        // Bridge shutdown, or a deliberate reconnect nudge (session delete): end the stream
+        // so the desktop reconnects and its health cycle refreshes cached session lists.
+        tokio::select! {
+            _ = shutdown.wait_for(|v| *v) => {}
+            _ = sse_epoch.changed() => {}
+        }
+    });
 
     Sse::new(stream).keep_alive(
         KeepAlive::new()

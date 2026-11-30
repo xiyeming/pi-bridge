@@ -1,0 +1,227 @@
+//! `GET /api/fs/{list,find,read}` — the desktop's file pickers, mentions, and preview reads.
+//!
+//! Shapes (`crates/opencode-kit/src/servers/fs.rs`):
+//! - `list`/`find` → `{ location: {directory}, data: [{path, type: "file"|"directory"}] }`
+//!   (paths may be absolute; the client joins relative ones onto `location`);
+//! - `read/{encoded-path}?location[directory]=…` → the raw bytes.
+//!
+//! Every path is canonicalized and required to stay under the project root.
+
+use std::path::PathBuf;
+use std::path::Path as FsPath;
+use std::sync::Arc;
+
+use axum::{
+    extract::{Path, Query, State},
+    http::StatusCode,
+    response::{IntoResponse, Response},
+    Json,
+};
+use serde_json::json;
+
+use crate::state::AppState;
+
+#[derive(serde::Deserialize)]
+pub struct FsQuery {
+    #[serde(rename = "location[directory]")]
+    location: Option<String>,
+    #[serde(rename = "path")]
+    path: Option<String>,
+    #[serde(rename = "query")]
+    query: Option<String>,
+    #[serde(rename = "type")]
+    kind: Option<String>,
+    #[serde(rename = "limit")]
+    limit: Option<u32>,
+}
+
+/// Canonicalized project root every fs path must stay under.
+fn root(state: &AppState) -> PathBuf {
+    PathBuf::from(&state.project.directory)
+}
+
+fn confine(root_dir: &FsPath, requested: &str) -> Option<PathBuf> {
+    let root_canonical = root_dir.canonicalize().ok()?;
+    let candidate = if FsPath::new(requested).is_absolute() {
+        PathBuf::from(requested)
+    } else {
+        root_dir.join(requested)
+    };
+    // How many leading components belong to the root; a candidate outside the root is
+    // rejected outright, everything else is normalized lexically (no filesystem state
+    // involved, so ".." can never sneak past by way of symlinks or missing files).
+    let root_components: usize = root_canonical.components().count();
+    if !candidate.starts_with(&root_canonical) {
+        return None;
+    }
+    let mut stack: Vec<std::ffi::OsString> =
+        root_canonical.components().map(|c| c.as_os_str().to_owned()).collect();
+    for component in candidate.components().skip(root_components) {
+        match component {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                stack.pop();
+            }
+            std::path::Component::Normal(name) => stack.push(name.to_owned()),
+            _ => {}
+        }
+    }
+    let resolved: PathBuf = stack.iter().collect();
+    resolved.starts_with(&root_canonical).then_some(resolved)
+}
+
+fn entry_json(path: &FsPath, root_dir: &FsPath, is_dir: bool) -> serde_json::Value {
+    let absolute = path.display().to_string();
+    let relative = path.strip_prefix(root_dir).map(|p| p.display().to_string()).unwrap_or_else(|_| absolute.clone());
+    json!({
+        "path": relative,
+        "absolute": absolute,
+        "type": if is_dir { "directory" } else { "file" },
+    })
+}
+
+/// `GET /api/fs/list?location[directory]=…&path=…`
+pub async fn list(State(state): State<Arc<AppState>>, Query(q): Query<FsQuery>) -> Response {
+    let root_dir = root(&state);
+    // The desktop lists `path` RELATIVE TO `location` (`client.file.list`): both are sent
+    // (location = the project root, path = the folder being expanded). Using location alone
+    // returned the root's entries for every folder, so expanded folders showed nothing.
+    let location = q.location.as_deref().unwrap_or(&state.project.directory);
+    let Some(location_dir) = confine(&root_dir, location) else {
+        return api_error(StatusCode::FORBIDDEN, "path escapes the project root");
+    };
+    let dir = match q.path.as_deref().filter(|p| !p.is_empty()) {
+        Some(path) => location_dir.join(path),
+        None => location_dir.clone(),
+    };
+    let Some(dir) = confine(&root_dir, &dir.display().to_string()) else {
+        return api_error(StatusCode::FORBIDDEN, "path escapes the project root");
+    };
+    let mut data = Vec::new();
+    if let Ok(read) = std::fs::read_dir(&dir) {
+        let mut rows: Vec<_> = read.flatten().collect();
+        rows.sort_by_key(|e| (e.file_type().map(|t| t.is_file()).unwrap_or(true), e.file_name()));
+        for entry in rows {
+            let is_dir = entry.file_type().map(|t| t.is_dir()).unwrap_or(false);
+            // Entries' paths are relative to `location` (the desktop joins them back onto it).
+            data.push(entry_json(&entry.path(), &location_dir, is_dir));
+        }
+    }
+    Json(json!({ "location": { "directory": location_dir.display().to_string() }, "data": data })).into_response()
+}
+
+/// `GET /api/fs/find?location[directory]=…&query=…&type=…&limit=…` — a bounded walk with
+/// substring (case-insensitive) name matching, skipping noise directories.
+pub async fn find(State(state): State<Arc<AppState>>, Query(q): Query<FsQuery>) -> Response {
+    let root_dir = root(&state);
+    let dir = q.location.as_deref().unwrap_or(&state.project.directory);
+    let Some(dir) = confine(&root_dir, dir) else {
+        return api_error(StatusCode::FORBIDDEN, "path escapes the project root");
+    };
+    let needle = q.query.clone().unwrap_or_default().to_lowercase();
+    let want_kind = q.kind.as_deref();
+    let limit = q.limit.unwrap_or(10).clamp(1, 100) as usize;
+    let mut data = Vec::new();
+    walk(&dir, &root_dir, &needle, want_kind, limit, &mut data, 0);
+    Json(json!({ "location": { "directory": dir.display().to_string() }, "data": data })).into_response()
+}
+
+const SKIP_DIRS: [&str; 7] = [".git", "node_modules", "target", "dist", "build", ".venv", "__pycache__"];
+
+fn walk(dir: &FsPath, root_dir: &FsPath, needle: &str, kind: Option<&str>, limit: usize, out: &mut Vec<serde_json::Value>, depth: usize) {
+    if out.len() >= limit || depth > 6 {
+        return;
+    }
+    let Ok(read) = std::fs::read_dir(dir) else { return };
+    let mut rows: Vec<_> = read.flatten().collect();
+    rows.sort_by_key(|e| e.file_name());
+    for entry in rows {
+        if out.len() >= limit {
+            return;
+        }
+        let name = entry.file_name().to_string_lossy().to_string();
+        let is_dir = entry.file_type().map(|t| t.is_dir()).unwrap_or(false);
+        if is_dir {
+            if SKIP_DIRS.contains(&name.as_str()) {
+                continue;
+            }
+            walk(&entry.path(), root_dir, needle, kind, limit, out, depth + 1);
+            continue;
+        }
+        if !needle.is_empty() && !name.to_lowercase().contains(needle) {
+            continue;
+        }
+        if let Some(want) = kind
+            && want != "file"
+        {
+            continue;
+        }
+        out.push(entry_json(&entry.path(), root_dir, false));
+    }
+}
+
+/// `GET /api/fs/read/{encoded-path}?location[directory]=…` — the raw bytes.
+pub async fn read(State(state): State<Arc<AppState>>, Path(encoded): Path<String>, Query(_q): Query<FsQuery>) -> Response {
+    let root_dir = root(&state);
+    let decoded = percent_decode(&encoded);
+    let requested = if FsPath::new(&decoded).is_absolute() {
+        decoded
+    } else {
+        format!("{}/{}", state.project.directory, decoded)
+    };
+    let Some(path) = confine(&root_dir, &requested) else {
+        return api_error(StatusCode::FORBIDDEN, "path escapes the project root");
+    };
+    if path.is_dir() {
+        return api_error(StatusCode::UNPROCESSABLE_ENTITY, "is a directory");
+    }
+    match std::fs::read(&path) {
+        Ok(bytes) => {
+            let mime = mime_of(&path);
+            ([(axum::http::header::CONTENT_TYPE, mime)], bytes).into_response()
+        }
+        Err(e) => api_error(StatusCode::NOT_FOUND, &format!("read {}: {e}", path.display())),
+    }
+}
+
+fn mime_of(path: &FsPath) -> &'static str {
+    match path.extension().and_then(|e| e.to_str()).unwrap_or("") {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "svg" => "image/svg+xml",
+        "pdf" => "application/pdf",
+        "json" => "application/json",
+        "css" => "text/css",
+        "js" | "mjs" => "text/javascript",
+        "html" | "htm" => "text/html",
+        "md" | "rs" | "py" | "ts" | "tsx" | "js_txt" | "toml" | "yaml" | "yml" | "sh" | "txt" | "log" | "xml" => "text/plain; charset=utf-8",
+        _ => "application/octet-stream",
+    }
+}
+
+fn percent_decode(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() + 1 && i + 2 <= bytes.len() - 1 + 1 {
+            let hex = bytes.get(i + 1..i + 3);
+            if let Some(hex) = hex
+                && let Ok(byte) = u8::from_str_radix(&String::from_utf8_lossy(hex), 16)
+            {
+                out.push(byte);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).to_string()
+}
+
+fn api_error(status: StatusCode, message: &str) -> Response {
+    (status, Json(json!({ "error": message }))).into_response()
+}
