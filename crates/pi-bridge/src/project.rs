@@ -61,6 +61,46 @@ impl ProjectInfo {
     }
 }
 
+/// All projects the bridge knows, keyed by canonical directory. The desktop adds projects via
+/// `GET /api/location?location[directory]=…` (resolve-or-create), so the bridge must resolve
+/// ANY directory, not just the one it started with.
+#[derive(Clone, Default)]
+pub struct ProjectRegistry {
+    by_dir: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, ProjectInfo>>>,
+}
+
+impl ProjectRegistry {
+    /// Resolves `dir` to a project, creating it on first sight. Canonicalizes so symlinks and
+    /// `.`/`..` don't make duplicates.
+    pub fn resolve(&self, dir: &str) -> ProjectInfo {
+        let canonical = std::fs::canonicalize(dir)
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|_| dir.to_owned());
+        if let Ok(map) = self.by_dir.lock()
+            && let Some(p) = map.get(&canonical)
+        {
+            return p.clone();
+        }
+        let info = ProjectInfo::detect(std::path::Path::new(&canonical));
+        if let Ok(mut map) = self.by_dir.lock() {
+            map.insert(canonical, info.clone());
+        }
+        info
+    }
+
+    pub fn list(&self) -> Vec<ProjectInfo> {
+        let Ok(map) = self.by_dir.lock() else { return Vec::new() };
+        let mut out: Vec<ProjectInfo> = map.values().cloned().collect();
+        out.sort_by(|a, b| a.name.cmp(&b.name));
+        out
+    }
+
+    #[allow(dead_code)] // for session→project lookups as multi-project grows
+    pub fn get_by_id(&self, id: &str) -> Option<ProjectInfo> {
+        self.by_dir.lock().ok()?.values().find(|p| p.id == id).cloned()
+    }
+}
+
 /// A stable id for a directory without pulling a hash crate: SipHash via `DefaultHasher`.
 /// Stability is per-process-family (std does not promise a fixed key across releases);
 /// good enough for M0 — the desktop keys projects by this id within one run.

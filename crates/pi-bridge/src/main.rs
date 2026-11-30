@@ -120,7 +120,7 @@ async fn run(cfg: BridgeConfig) -> ExitCode {
     });
 
     let app = api::router(state.clone());
-    eprintln!("pi-bridge v{} serving {} (project {})", state.version, state.base_url(), state.project.directory);
+    eprintln!("pi-bridge v{} serving {} (project {})", state.version, state.base_url(), state.default_project.directory);
     if registration.is_some() {
         eprintln!("pi-bridge: registered at {}", discovery::registration_path_display(&state));
         discovery::keep_registered(&state, shutdown_rx.clone());

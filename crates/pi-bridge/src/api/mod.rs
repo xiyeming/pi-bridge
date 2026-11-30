@@ -113,15 +113,20 @@ async fn info(State(state): State<Arc<AppState>>) -> Response {
 }
 
 async fn projects(State(state): State<Arc<AppState>>) -> Json<serde_json::Value> {
-    Json(json!([state.project.project_json()]))
+    Json(json!(state.projects.list().iter().map(|p| p.project_json()).collect::<Vec<_>>()))
 }
 
-async fn location(State(state): State<Arc<AppState>>) -> Json<serde_json::Value> {
-    Json(state.project.location_json())
+/// `GET /api/location?location[directory]=…` — resolve-or-create the project for the requested
+/// directory (the desktop's add-project flow calls this with the picked folder). Without a
+/// directory, the startup project.
+async fn location(State(state): State<Arc<AppState>>, axum::extract::Query(q): axum::extract::Query<std::collections::HashMap<String, String>>) -> Json<serde_json::Value> {
+    let dir = q.get("location[directory]").cloned().unwrap_or_else(|| state.default_project.directory.clone());
+    Json(state.projects.resolve(&dir).location_json())
 }
 
-async fn location_reload(State(state): State<Arc<AppState>>) -> Json<serde_json::Value> {
-    Json(state.project.location_json())
+async fn location_reload(State(state): State<Arc<AppState>>, axum::extract::Query(q): axum::extract::Query<std::collections::HashMap<String, String>>) -> Json<serde_json::Value> {
+    let dir = q.get("location[directory]").cloned().unwrap_or_else(|| state.default_project.directory.clone());
+    Json(state.projects.resolve(&dir).location_json())
 }
 
 /// No session to resume in M0; 404 reads as "none active".

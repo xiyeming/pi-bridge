@@ -36,8 +36,23 @@ pub struct FsQuery {
 }
 
 /// Canonicalized project root every fs path must stay under.
-fn root(state: &AppState) -> PathBuf {
-    PathBuf::from(&state.project.directory)
+/// The confinement root for a request: the project containing the requested location, else the
+/// location itself (multi-project: each project's fs is confined to its own root).
+fn root_for(state: &AppState, location: &str) -> PathBuf {
+    let canonical = std::fs::canonicalize(location)
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|_| location.to_owned());
+    // The project whose directory contains (or equals) the location.
+    if let Some(project) = state
+        .projects
+        .list()
+        .into_iter()
+        .filter(|p| canonical == p.directory || canonical.starts_with(&format!("{}/", p.directory)))
+        .max_by_key(|p| p.directory.len())
+    {
+        return PathBuf::from(project.directory);
+    }
+    PathBuf::from(canonical)
 }
 
 fn confine(root_dir: &FsPath, requested: &str) -> Option<PathBuf> {
@@ -82,11 +97,11 @@ fn entry_json(path: &FsPath, root_dir: &FsPath, is_dir: bool) -> serde_json::Val
 
 /// `GET /api/fs/list?location[directory]=…&path=…`
 pub async fn list(State(state): State<Arc<AppState>>, Query(q): Query<FsQuery>) -> Response {
-    let root_dir = root(&state);
     // The desktop lists `path` RELATIVE TO `location` (`client.file.list`): both are sent
     // (location = the project root, path = the folder being expanded). Using location alone
     // returned the root's entries for every folder, so expanded folders showed nothing.
-    let location = q.location.as_deref().unwrap_or(&state.project.directory);
+    let location = q.location.as_deref().unwrap_or(&state.default_project.directory);
+    let root_dir = root_for(&state, location);
     let Some(location_dir) = confine(&root_dir, location) else {
         return api_error(StatusCode::FORBIDDEN, "path escapes the project root");
     };
@@ -113,9 +128,9 @@ pub async fn list(State(state): State<Arc<AppState>>, Query(q): Query<FsQuery>) 
 /// `GET /api/fs/find?location[directory]=…&query=…&type=…&limit=…` — a bounded walk with
 /// substring (case-insensitive) name matching, skipping noise directories.
 pub async fn find(State(state): State<Arc<AppState>>, Query(q): Query<FsQuery>) -> Response {
-    let root_dir = root(&state);
-    let dir = q.location.as_deref().unwrap_or(&state.project.directory);
-    let Some(dir) = confine(&root_dir, dir) else {
+    let location = q.location.as_deref().unwrap_or(&state.default_project.directory);
+    let root_dir = root_for(&state, location);
+    let Some(dir) = confine(&root_dir, location) else {
         return api_error(StatusCode::FORBIDDEN, "path escapes the project root");
     };
     let needle = q.query.clone().unwrap_or_default().to_lowercase();
@@ -161,13 +176,13 @@ fn walk(dir: &FsPath, root_dir: &FsPath, needle: &str, kind: Option<&str>, limit
 }
 
 /// `GET /api/fs/read/{encoded-path}?location[directory]=…` — the raw bytes.
-pub async fn read(State(state): State<Arc<AppState>>, Path(encoded): Path<String>, Query(_q): Query<FsQuery>) -> Response {
-    let root_dir = root(&state);
+pub async fn read(State(state): State<Arc<AppState>>, Path(encoded): Path<String>, Query(q): Query<FsQuery>) -> Response {
+    let root_dir = root_for(&state, q.location.as_deref().unwrap_or(&state.default_project.directory));
     let decoded = percent_decode(&encoded);
     let requested = if FsPath::new(&decoded).is_absolute() {
         decoded
     } else {
-        format!("{}/{}", state.project.directory, decoded)
+        format!("{}/{}", state.default_project.directory, decoded)
     };
     let Some(path) = confine(&root_dir, &requested) else {
         return api_error(StatusCode::FORBIDDEN, "path escapes the project root");

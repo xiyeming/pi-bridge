@@ -18,8 +18,11 @@ pub struct AppState {
     /// Scratch space for uploads/media (`/api/info`'s `paths.tmp`).
     pub tmp_dir: PathBuf,
     pub hostname: Option<String>,
-    /// The one project the bridge exposes (`--project`, else the working directory).
-    pub project: ProjectInfo,
+    /// All projects the bridge knows (the `--project` one plus any added via the desktop).
+    pub projects: crate::project::ProjectRegistry,
+    /// The startup project (`--project`, else the working directory): the fallback when a
+    /// request names no directory.
+    pub default_project: ProjectInfo,
     /// Session registry: pi children, event translation, SSE hub.
     pub registry: Arc<Registry>,
     /// Flips true at shutdown so SSE streams end at once (a hanging stream would keep
@@ -72,7 +75,12 @@ impl AppState {
             version: env!("CARGO_PKG_VERSION"),
             tmp_dir,
             hostname: hostname(),
-            project,
+            projects: {
+                let registry = crate::project::ProjectRegistry::default();
+                registry.resolve(&project.directory);
+                registry
+            },
+            default_project: project.clone(),
             registry: Registry::new(
                 crate::hub::Hub::new(),
                 pi_bin,

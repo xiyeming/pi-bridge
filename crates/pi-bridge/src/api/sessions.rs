@@ -22,8 +22,10 @@ pub async fn create_session(State(state): State<Arc<AppState>>, body: Json<Value
         .pointer("/location/directory")
         .and_then(|v| v.as_str())
         .filter(|s| !s.is_empty())
-        .unwrap_or(&state.project.directory)
+        .unwrap_or(&state.default_project.directory)
         .to_owned();
+    // Resolve (and register) the project for the session's directory.
+    let _ = state.projects.resolve(&directory);
     let agent = body.get("agent").and_then(|v| v.as_str()).filter(|s| !s.is_empty()).unwrap_or("build").to_owned();
     match state.registry.create_session(wanted_id, &directory, &agent) {
         Ok(session) => {
@@ -35,7 +37,7 @@ pub async fn create_session(State(state): State<Arc<AppState>>, body: Json<Value
                 "session.created",
                 json!({
                     "sessionID": meta.id,
-                    "projectID": state.project.id,
+                    "projectID": state.projects.resolve(&meta.directory).id,
                     "title": meta.title,
                     "time": { "created": meta.created_ms },
                 }),
@@ -63,11 +65,12 @@ pub async fn delete_session(State(state): State<Arc<AppState>>, Path(id): Path<S
                 // one, and `sessions_listed` replaces the list wholesale).
                 let survivor = state.registry.list().into_iter().next().map(|m| m.id);
                 if let Some(survivor) = survivor {
+                    let project_id = state.projects.resolve(&state.default_project.directory).id;
                     state.registry.hub.publish(
                         "session.created",
                         json!({
                             "sessionID": survivor,
-                            "projectID": state.project.id,
+                            "projectID": project_id,
                             "time": { "created": crate::state::now_secs() },
                         }),
                     );
@@ -241,7 +244,7 @@ pub async fn fork_session(
         "session.created",
         json!({
             "sessionID": meta.id,
-            "projectID": state.project.id,
+            "projectID": state.projects.resolve(&meta.directory).id,
             "title": meta.title,
             "time": { "created": meta.created_ms },
         }),
@@ -509,7 +512,7 @@ fn session_json(state: &AppState, meta: &SessionMeta) -> Value {
         .unwrap_or(Value::Null);
     json!({
         "id": meta.id,
-        "projectID": state.project.id,
+        "projectID": state.projects.resolve(&meta.directory).id,
         "title": meta.title,
         "location": { "directory": meta.directory },
         "agent": meta.agent,

@@ -47,7 +47,8 @@
 | **命令列表** | pi 的扩展命令 / 提示模板 / 技能 → 桌面 `/` 命令面板，斜杠命令直接执行 |
 | **compact / fork / revert** | 上下文压缩、会话分叉（含边界截断）、回滚（两段式 stage / commit） |
 | **模型目录** | pi 配置的供应商 / 模型（`get_available_models`）→ 桌面模型选择器 |
-| **文件浏览** | `/api/fs/{list,find,read}`，项目根 confinement 防越界 |
+| **多项目** | 主页添加项目即解析注册（resolve-or-create），会话/终端/fs 按项目隔离，pi 子进程在项目目录运行 |
+| **文件浏览** | `/api/fs/{list,find,read}`，按项目根 confinement 防越界 |
 | **删除同步** | 删除会话实时从桌面列表移除（含上游 Rune 缓存缺陷的补丁） |
 
 ## 快速开始

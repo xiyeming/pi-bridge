@@ -268,7 +268,8 @@ impl Session {
             (args, env)
         };
         let env_refs: Vec<(&str, String)> = env.iter().map(|(k, v)| (k.as_str(), v.clone())).collect();
-        let pi = PiRpc::spawn(&self.config.pi_bin, &self.config.cwd, &args, &env_refs)?;
+        let cwd = self.meta.lock().map(|m| std::path::PathBuf::from(&m.directory)).unwrap_or_else(|_| self.config.cwd.clone());
+        let pi = PiRpc::spawn(&self.config.pi_bin, &cwd, &args, &env_refs)?;
         let stored = self.pi_session_path();
         if let Some(path) = &stored {
             let switch = pi
@@ -576,7 +577,9 @@ impl Registry {
         let config = self.session_config();
         let (args, env) = self.child_launch_config(&session_id);
         let env_refs: Vec<(&str, String)> = env.iter().map(|(k, v)| (k.as_str(), v.clone())).collect();
-        let pi = PiRpc::spawn(&self.pi_bin, &self.cwd, &args, &env_refs)?;
+        // The child runs in the SESSION's directory (multi-project: each project its own cwd).
+        let cwd = std::path::PathBuf::from(directory);
+        let pi = PiRpc::spawn(&self.pi_bin, &cwd, &args, &env_refs)?;
         let meta = SessionMeta {
             id: session_id,
             title: "New session".into(),
