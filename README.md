@@ -141,6 +141,18 @@ systemctl --user enable --now pi-bridge  # 单元文件需按环境生成
 - **每会话一个 pi 子进程**：隔离 abort / compact 状态，崩溃不拖垮其他会话；空闲回收，transcript 持久化在 pi 会话文件，重开无损。
 - **权限审批**：桥给每个 pi 子进程注入 [`extension/pi-bridge-approval.js`](extension/pi-bridge-approval.js)，拦截 `tool_call` → 桥挂起 HTTP 请求 → SSE `permission.asked` → 桌面审批 → 回复放行 / 拒绝。安全工具（read / grep 等）免审批；通道失败 / 超时（10 分钟）默认拒绝。
 
+## 跨平台
+
+桥本体（Rust）三平台可编译运行：
+
+| 平台 | 构建 | 启动器 | 说明 |
+| --- | --- | --- | --- |
+| **Linux** | `cargo build --release` | `pkg/opencode-pi.sh` | Arch 包：`pkg/build.sh` + `pacman -U` |
+| **Windows** | `cargo build --release --target x86_64-pc-windows-gnu` | `pkg/opencode-pi.ps1`（PowerShell） | 默认 shell：PowerShell → cmd；ConPTY |
+| **macOS** | `cargo build --release`（在 macOS 上） | `pkg/opencode-pi.sh` | 默认 shell：zsh → bash |
+
+服务发现路径全平台统一（`~/.local/state/opencode/service.json`，XDG 风格），桌面在各平台都探测该位置。Windows 交叉检查：`cargo check --target x86_64-pc-windows-gnu`。
+
 ## 关键契约
 
 桥的行为逐条对照 opencode-kit 客户端源码，契约自测（[`scripts/contract-check.py`](scripts/contract-check.py)）覆盖：

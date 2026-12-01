@@ -142,6 +142,18 @@ systemctl --user enable --now pi-bridge  # generate the unit for your environmen
 - **One pi child per session**: isolates abort / compact state; a crash never takes down other sessions. Idle children are reaped; transcripts persist in pi session files and resume losslessly.
 - **Permission approval**: the bridge injects [`extension/pi-bridge-approval.js`](extension/pi-bridge-approval.js) into every pi child, intercepting `tool_call` → the bridge holds the HTTP request → SSE `permission.asked` → desktop approval → allow / deny. Safe tools (read / grep / …) skip approval; channel failure or timeout (10 min) denies by default.
 
+## Cross-platform
+
+The bridge (Rust) builds and runs on all three platforms:
+
+| Platform | Build | Launcher | Notes |
+| --- | --- | --- | --- |
+| **Linux** | `cargo build --release` | `pkg/opencode-pi.sh` | Arch package: `pkg/build.sh` + `pacman -U` |
+| **Windows** | `cargo build --release --target x86_64-pc-windows-gnu` | `pkg/opencode-pi.ps1` (PowerShell) | Default shell: PowerShell → cmd; ConPTY |
+| **macOS** | `cargo build --release` (on macOS) | `pkg/opencode-pi.sh` | Default shell: zsh → bash |
+
+The service discovery path is the same XDG-style path on every platform (`~/.local/state/opencode/service.json`), which the desktop probes everywhere. Windows cross-check: `cargo check --target x86_64-pc-windows-gnu`.
+
 ## Key contracts
 
 The bridge's behavior is checked line-by-line against the opencode-kit client source; the contract tests ([`scripts/contract-check.py`](scripts/contract-check.py)) cover:
