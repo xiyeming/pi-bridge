@@ -155,7 +155,8 @@ fn existing_live_server(path: &Path) -> Option<String> {
     process_alive(pid).then(|| pid.to_string())
 }
 
-/// Best-effort liveness: signal 0 on unix.
+/// Best-effort liveness: signal 0 on unix, and a zombie (`kill -9` before its parent reaps)
+/// counts as dead — otherwise a freshly killed competitor blocks re-registration.
 fn process_alive(pid: u64) -> bool {
     #[cfg(unix)]
     {
@@ -165,7 +166,18 @@ fn process_alive(pid: u64) -> bool {
             fn kill(pid: i32, sig: i32) -> i32;
         }
         // SAFETY: probe-only syscall with valid arguments.
-        unsafe { kill(pid as i32, 0) == 0 }
+        if unsafe { kill(pid as i32, 0) } != 0 {
+            return false;
+        }
+        // A zombie still answers kill(0); read its state from /proc.
+        if let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+            // state is the field after the closing paren of the comm (which may contain spaces).
+            if let Some(after) = stat.rsplit(')').next()
+                && after.trim_start().starts_with('Z') {
+                    return false;
+                }
+        }
+        true
     }
     #[cfg(not(unix))]
     {

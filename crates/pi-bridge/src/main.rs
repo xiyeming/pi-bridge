@@ -106,6 +106,9 @@ async fn run(cfg: BridgeConfig) -> ExitCode {
             }
         }
     }
+    // The registration watchdog runs even when the initial register refused (a live
+    // competitor owned service.json): once the competitor exits, the bridge takes over.
+    discovery::keep_registered(&state, shutdown_rx.clone());
 
     // Idle shutdown: once a client has connected and then every SSE stream is gone for
     // `--idle-shutdown` seconds, exit (the desktop closing drops its stream; a clientless
@@ -148,7 +151,6 @@ async fn run(cfg: BridgeConfig) -> ExitCode {
     eprintln!("pi-bridge v{} serving {} (project {})", state.version, state.base_url(), state.default_project.directory);
     if registration.is_some() {
         eprintln!("pi-bridge: registered at {}", discovery::registration_path_display(&state));
-        discovery::keep_registered(&state, shutdown_rx.clone());
     }
     println!(
         "PI-BRIDGE-READY {}",
