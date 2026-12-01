@@ -52,18 +52,57 @@
 
 ## Quick start
 
+### Install
+
 ```sh
 # Build
 cargo build --release
 
-# Run (registers into OpenCode's service.json; the desktop discovers it automatically)
-./target/release/pi-bridge --project ~/your-repo
+# Or build the Arch package (produces opencode-pi-*.pkg.tar.zst)
+pkg/build.sh
+sudo pacman -U pkg/*.pkg.tar.zst
+```
 
-# Or the dev script (cleanly restarts the bridge + the opencode-rune desktop)
+### Launch (recommended: the one-command launcher)
+
+Once installed, use the `opencode-pi` launcher — **it starts both the bridge and the desktop**:
+
+```sh
+opencode-pi ~/your-repo    # the bridge runs in the project dir; defaults to $HOME
+```
+
+Launcher flow:
+
+1. Checks whether the bridge is running (reuses it; otherwise starts it and waits for `PI-BRIDGE-READY`)
+2. Launches the opencode-rune desktop (`OPENCODE_DESKTOP_REUSE_SERVER=1` adopts the bridge)
+
+The bridge stays resident (closing the desktop window doesn't stop it; the next launch connects instantly). Logs: `~/.local/state/opencode/pi-bridge.log`.
+
+### Run the bridge alone
+
+```sh
+# Registers into OpenCode's service.json; the desktop discovers it automatically
+pi-bridge --project ~/your-repo
+
+# Dev: clean restart of the bridge + the opencode-rune desktop together
 scripts/dev-restart.sh
 ```
 
-On startup, stdout prints one `PI-BRIDGE-READY {"url":…,"password":…}` line; diagnostics go to stderr.
+The bridge's stdout prints one `PI-BRIDGE-READY {"url":…,"password":…}` line; diagnostics go to stderr.
+
+### Autostart (optional)
+
+Hyprland (`~/.config/hypr/hyprland.conf`):
+
+```sh
+exec-once = opencode-pi ~/your-repo
+```
+
+Or a systemd user service (auto-restart on crash):
+
+```sh
+systemctl --user enable --now pi-bridge  # generate the unit for your environment first
+```
 
 ### CLI options
 
