@@ -47,7 +47,10 @@
 | **Command list** | pi's extension commands / prompt templates / skills → desktop `/` palette, slash commands run directly |
 | **compact / fork / revert** | Context compaction, session forking (with boundary truncation), two-phase revert (stage / commit) |
 | **Model catalog** | pi's configured providers / models (`get_available_models`) → desktop model picker |
-| **File browsing** | `/api/fs/{list,find,read}` with project-root confinement |
+| **Multi-project** | Add a project on Home and it's resolved/registered (resolve-or-create); sessions, terminals and fs are isolated per project, each pi child runs in its project directory |
+| **VCS review panel** | `/api/vcs` status / diff / branches backed by `git` in the project directory — the desktop's review panel shows real changes |
+| **Cost tracking** | Session costs accumulate from pi step usages, stream live via `session.usage.updated`, and restore on cold start |
+| **File browsing** | `/api/fs/{list,find,read}` with per-project-root confinement |
 | **Delete sync** | Deleted sessions leave the desktop list in real time (includes a patch for an upstream Rune cache gap) |
 
 ## Quick start
@@ -65,7 +68,7 @@ sudo pacman -U pkg/*.pkg.tar.zst
 
 ### Launch (recommended: the one-command launcher)
 
-Once installed, use the `opencode-pi` launcher — **it starts both the bridge and the desktop**:
+Once installed, use the `opencode-pi` launcher — **it starts both the bridge and the desktop, with a bound lifecycle** (closing the desktop window makes the bridge exit too — no orphan daemon):
 
 ```sh
 opencode-pi ~/your-repo    # the bridge runs in the project dir; defaults to $HOME
@@ -73,10 +76,13 @@ opencode-pi ~/your-repo    # the bridge runs in the project dir; defaults to $HO
 
 Launcher flow:
 
-1. Checks whether the bridge is running (reuses it; otherwise starts it and waits for `PI-BRIDGE-READY`)
-2. Launches the opencode-rune desktop (`OPENCODE_DESKTOP_REUSE_SERVER=1` adopts the bridge)
+1. Competition cleanup: kills any official `opencode serve` that would hijack `service.json`
+2. Checks whether the bridge is running (reuses it; otherwise starts it and waits for `PI-BRIDGE-READY`)
+3. Registration check: `service.json` must point at this bridge (if hijacked → restarts the bridge to re-register)
+4. Launches the opencode-rune desktop (`OPENCODE_DESKTOP_REUSE_SERVER=1` adopts the bridge)
+5. Desktop exits → the bridge exits with it
 
-The bridge stays resident (closing the desktop window doesn't stop it; the next launch connects instantly). Logs: `~/.local/state/opencode/pi-bridge.log`.
+Session data lives in a persistent directory (`~/.local/state/pi-bridge/sessions/`), so closing the desktop **never loses data** — the next launch resumes everything. Bridge logs: `~/.local/state/opencode/pi-bridge.log`.
 
 ### Run the bridge alone
 
@@ -174,7 +180,7 @@ Full design and milestones: [`docs/pi-adaptation-plan.md`](docs/pi-adaptation-pl
 
 ## Status
 
-- ✅ M0 connection surface / M1 chat loop + persistence / M2 permissions + compact + fork + revert + fs + model catalog / M3 forms + pty + media + command list
+- ✅ M0 connection surface / M1 chat loop + persistence / M2 permissions + compact + fork + revert + fs + model catalog + delete sync / M3 forms + pty + media + command list + multi-project + VCS review + cost tracking
 - ⏸ inbox / subagents: no direct pi equivalent; the bridge 404s and the desktop hides the UI gracefully
 - 23 contract tests passing, `clippy` clean
 

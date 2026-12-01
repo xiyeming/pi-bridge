@@ -177,12 +177,19 @@ fn walk(dir: &FsPath, root_dir: &FsPath, needle: &str, kind: Option<&str>, limit
 
 /// `GET /api/fs/read/{encoded-path}?location[directory]=…` — the raw bytes.
 pub async fn read(State(state): State<Arc<AppState>>, Path(encoded): Path<String>, Query(q): Query<FsQuery>) -> Response {
-    let root_dir = root_for(&state, q.location.as_deref().unwrap_or(&state.default_project.directory));
+    let location = q.location.as_deref().unwrap_or(&state.default_project.directory);
+    let root_dir = root_for(&state, location);
+    // The desktop sends `path` RELATIVE TO `location[directory]` (the session's directory,
+    // `features/files/src/data.rs`), not to the default project: join it onto `location`,
+    // exactly like `list` does, or previews 404 whenever the session dir isn't the default.
+    let Some(base) = confine(&root_dir, location) else {
+        return api_error(StatusCode::FORBIDDEN, "path escapes the project root");
+    };
     let decoded = percent_decode(&encoded);
     let requested = if FsPath::new(&decoded).is_absolute() {
         decoded
     } else {
-        format!("{}/{}", state.default_project.directory, decoded)
+        base.join(&decoded).display().to_string()
     };
     let Some(path) = confine(&root_dir, &requested) else {
         return api_error(StatusCode::FORBIDDEN, "path escapes the project root");

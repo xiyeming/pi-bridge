@@ -48,6 +48,8 @@
 | **compact / fork / revert** | 上下文压缩、会话分叉（含边界截断）、回滚（两段式 stage / commit） |
 | **模型目录** | pi 配置的供应商 / 模型（`get_available_models`）→ 桌面模型选择器 |
 | **多项目** | 主页添加项目即解析注册（resolve-or-create），会话/终端/fs 按项目隔离，pi 子进程在项目目录运行 |
+| **VCS 审查面板** | `/api/vcs` 状态 / diff / 分支（项目目录内运行 `git`）——桌面审查面板显示真实变更 |
+| **成本跟踪** | 会话成本从 pi 步进用量累计，`session.usage.updated` 实时推送，冷恢复重建累计值 |
 | **文件浏览** | `/api/fs/{list,find,read}`，按项目根 confinement 防越界 |
 | **删除同步** | 删除会话实时从桌面列表移除（含上游 Rune 缓存缺陷的补丁） |
 
@@ -66,7 +68,7 @@ sudo pacman -U pkg/*.pkg.tar.zst
 
 ### 启动（推荐：一键启动器）
 
-安装后使用 `opencode-pi` 启动器——**自动同时启动桥和桌面**：
+安装后使用 `opencode-pi` 启动器——**自动同时启动桥和桌面**，且**生命周期绑定**（关闭桌面窗口，桥跟随退出，不留孤儿进程）：
 
 ```sh
 opencode-pi ~/your-repo    # 桥在项目目录运行；不带参数则用 $HOME
@@ -74,10 +76,13 @@ opencode-pi ~/your-repo    # 桥在项目目录运行；不带参数则用 $HOME
 
 启动器流程：
 
-1. 检测桥是否在运行（在 → 复用；不在 → 启动并等待 `PI-BRIDGE-READY`）
-2. 启动 opencode-rune 桌面（`OPENCODE_DESKTOP_REUSE_SERVER=1` 收编桥）
+1. 竞争清理：终止可能抢注 `service.json` 的官方 `opencode serve`
+2. 检测桥是否在运行（在 → 复用；不在 → 启动并等待 `PI-BRIDGE-READY`）
+3. 注册校验：`service.json` 必须指向本桥（被抢占 → 自动重启桥重新注册）
+4. 启动 opencode-rune 桌面（`OPENCODE_DESKTOP_REUSE_SERVER=1` 收编桥）
+5. 桌面退出 → 桥跟随退出
 
-桥作为守护进程常驻（关闭桌面窗口不影响，下次打开秒连）。日志在 `~/.local/state/opencode/pi-bridge.log`。
+会话数据在持久目录（`~/.local/state/pi-bridge/sessions/`），关闭桌面**不丢数据**，下次启动完整恢复。桥日志在 `~/.local/state/opencode/pi-bridge.log`。
 
 ### 单独启动桥
 
@@ -174,7 +179,7 @@ scripts/dev-restart.sh               # 干净重启桥 + 桌面
 
 ## 状态
 
-- ✅ M0 连接面 / M1 聊天闭环 + 持久化 / M2 权限 + compact + fork + revert + fs + 模型目录 / M3 form + pty + media + 命令列表
+- ✅ M0 连接面 / M1 聊天闭环 + 持久化 / M2 权限 + compact + fork + revert + fs + 模型目录 + 删除同步 / M3 form + pty + media + 命令列表 + 多项目 + VCS 审查 + 成本跟踪
 - ⏸ inbox / subagents：pi 无直接对应模型，桥 404 优雅降级（桌面对应 UI 自动隐藏）
 - 契约自测 23 项全绿，`clippy` 零警告
 
