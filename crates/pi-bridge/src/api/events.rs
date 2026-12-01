@@ -21,7 +21,9 @@ use futures::StreamExt;
 
 use crate::state::AppState;
 
-/// Decrements the live-stream count on drop (covers every exit path of the SSE future).
+/// Decrements the live-stream count when the SSE stream itself is dropped. The guard must
+/// live INSIDE the stream (not in the handler — the handler returns before the stream ends,
+/// and a handler-local guard decrements immediately, leaving the count always zero).
 struct StreamGuard(std::sync::Arc<std::sync::atomic::AtomicUsize>);
 impl Drop for StreamGuard {
     fn drop(&mut self) {
@@ -34,7 +36,7 @@ pub async fn events(
 ) -> Sse<impl Stream<Item = Result<SseEvent, Infallible>>> {
     state.active_streams.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     state.ever_connected.store(true, std::sync::atomic::Ordering::Relaxed);
-    let _guard = StreamGuard(state.active_streams.clone());
+    let guard = StreamGuard(state.active_streams.clone());
     let handshake = serde_json::to_string(&state.registry.hub.handshake()).unwrap_or_default();
     let records = state.registry.hub.subscribe();
     let mut shutdown = state.shutdown.clone();
@@ -52,6 +54,8 @@ pub async fn events(
     .take_until(async move {
         // Bridge shutdown, or a deliberate reconnect nudge (session delete): end the stream
         // so the desktop reconnects and its health cycle refreshes cached session lists.
+        // `guard` is captured here: it decrements the live count exactly when the stream ends.
+        let _guard = guard;
         tokio::select! {
             _ = shutdown.wait_for(|v| *v) => {}
             _ = sse_epoch.changed() => {}
