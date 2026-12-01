@@ -21,7 +21,9 @@ else
     log "启动 pi-bridge（项目: $PROJECT）…"
     mkdir -p "$STATE_DIR/opencode"
     rm -f "$READY_FILE"
+    mkdir -p "${XDG_STATE_HOME:-$HOME/.local/state}/pi-bridge/sessions"
     setsid nohup "$PI_BRIDGE_BIN" --project "$PROJECT" \
+        --session-dir "${XDG_STATE_HOME:-$HOME/.local/state}/pi-bridge/sessions" \
         > "$STATE_DIR/opencode/pi-bridge.log" 2>&1 < /dev/null &
     # 等待 READY（stdout 被重定向到日志，从日志读）
     for _ in $(seq 1 50); do

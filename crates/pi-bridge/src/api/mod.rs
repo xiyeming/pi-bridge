@@ -7,6 +7,7 @@ mod fs;
 mod permissions;
 mod pty;
 mod sessions;
+mod vcs;
 
 use std::sync::Arc;
 
@@ -31,6 +32,10 @@ pub fn router(state: Arc<AppState>) -> Router {
     // Basic header — the desktop's tungstenite client sends no Authorization on the upgrade.
     let ws_routes = Router::new()
         .route("/api/experimental/persistent-pty/{id}/connect", get(pty::connect))
+        .route("/api/vcs", get(vcs::vcs))
+        .route("/api/vcs/status", get(vcs::status))
+        .route("/api/vcs/diff", get(vcs::diff))
+        .route("/api/vcs/branch", get(vcs::branches))
         .with_state(state.clone());
     let api = Router::new()
         .route("/api/info", get(info))
