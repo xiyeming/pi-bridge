@@ -53,18 +53,57 @@
 
 ## 快速开始
 
+### 安装
+
 ```sh
 # 构建
 cargo build --release
 
-# 启动（自动注册到 OpenCode 的 service.json，桌面自动发现）
-./target/release/pi-bridge --project ~/your-repo
+# 或用 Arch 打包脚本（产出 opencode-pi-*.pkg.tar.zst）
+pkg/build.sh
+sudo pacman -U pkg/*.pkg.tar.zst
+```
 
-# 或用开发脚本（桥 + opencode-rune 桌面一起干净重启）
+### 启动（推荐：一键启动器）
+
+安装后使用 `opencode-pi` 启动器——**自动同时启动桥和桌面**：
+
+```sh
+opencode-pi ~/your-repo    # 桥在项目目录运行；不带参数则用 $HOME
+```
+
+启动器流程：
+
+1. 检测桥是否在运行（在 → 复用；不在 → 启动并等待 `PI-BRIDGE-READY`）
+2. 启动 opencode-rune 桌面（`OPENCODE_DESKTOP_REUSE_SERVER=1` 收编桥）
+
+桥作为守护进程常驻（关闭桌面窗口不影响，下次打开秒连）。日志在 `~/.local/state/opencode/pi-bridge.log`。
+
+### 单独启动桥
+
+```sh
+# 桥会注册到 OpenCode 的 service.json，桌面自动发现
+pi-bridge --project ~/your-repo
+
+# 开发场景：桥 + 桌面一起干净重启
 scripts/dev-restart.sh
 ```
 
-启动后 stdout 输出一行 `PI-BRIDGE-READY {"url":…,"password":…}`，诊断走 stderr。
+桥 stdout 输出一行 `PI-BRIDGE-READY {"url":…,"password":…}`，诊断走 stderr。
+
+### 开机自启（可选）
+
+Hyprland（`~/.config/hypr/hyprland.conf`）：
+
+```sh
+exec-once = opencode-pi ~/your-repo
+```
+
+或 systemd 用户服务（桥崩溃自动重启）：
+
+```sh
+systemctl --user enable --now pi-bridge  # 单元文件需按环境生成
+```
 
 ### 命令行选项
 
