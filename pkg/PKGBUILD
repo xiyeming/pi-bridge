@@ -23,8 +23,9 @@ package() {
     install -Dm755 "$BINDIR/opencode-desktop" "$pkgdir/usr/bin/opencode-desktop"
     install -Dm755 "$BINDIR/pi-bridge" "$pkgdir/usr/bin/pi-bridge"
 
-    # 启动器
+    # 启动器（.ps1 为 Windows 参考，随包附带）
     install -Dm755 "$startdir/opencode-pi.sh" "$pkgdir/usr/bin/opencode-pi"
+    install -Dm644 "$startdir/opencode-pi.ps1" "$pkgdir/usr/share/doc/opencode-pi/opencode-pi.ps1"
 
     # 桌面入口
     install -Dm644 "$startdir/opencode-pi.desktop" "$pkgdir/usr/share/applications/opencode-pi.desktop"
