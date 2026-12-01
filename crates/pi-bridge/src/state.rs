@@ -32,6 +32,13 @@ pub struct AppState {
     pub permissions: crate::permissions::PermissionHub,
     /// Persistent PTYs: the desktop's terminal panel.
     pub pty: crate::pty::PtyManager,
+    /// Live `/api/event` subscriber count. The idle-shutdown watcher exits the bridge once
+    /// every client has been gone for `--idle-shutdown` seconds (the desktop closing drops its
+    /// SSE stream; a bridge with no clients has nothing to serve).
+    pub active_streams: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    /// Set on the first SSE connection: the idle watcher only arms after a client has been
+    /// seen, so a bridge started before its desktop waits indefinitely.
+    pub ever_connected: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// One-shot: the next `/api/info` answers 503. Reserved for a future planned-reconnect
     /// nudge (the session-delete health-cycle experiment was removed: it raced event delivery).
     #[allow(dead_code)]
@@ -94,6 +101,8 @@ impl AppState {
             shutdown,
             permissions: crate::permissions::PermissionHub::default(),
             pty: crate::pty::PtyManager::default(),
+            active_streams: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            ever_connected: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             info_degraded_once: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             sse_epoch_tx: sse_epoch.0,
             sse_epoch_rx: sse_epoch.1,
@@ -141,13 +150,15 @@ pub struct BridgeConfig {
     pub safe_tools: Option<String>,
     /// `--no-approval`: run children without the permission approval extension.
     pub no_approval: bool,
+    /// Seconds with zero SSE clients before the bridge exits (0 = never; default 120).
+    pub idle_shutdown: u64,
     /// Where pi children persist their session files (default: `<XDG state>/pi-bridge/sessions`).
     pub session_dir: Option<PathBuf>,
 }
 
 impl BridgeConfig {
     pub fn from_args<I: Iterator<Item = String>>(args: I) -> Result<Self, String> {
-        let mut cfg = BridgeConfig { register: true, ..Default::default() };
+        let mut cfg = BridgeConfig { register: true, idle_shutdown: 120, ..Default::default() };
         let mut it = args;
         while let Some(arg) = it.next() {
             let mut value = |name: &str| {
@@ -180,6 +191,10 @@ impl BridgeConfig {
                 "--approval-extension" => cfg.approval_extension = Some(PathBuf::from(value("--approval-extension")?)),
                 "--safe-tools" => cfg.safe_tools = Some(value("--safe-tools")?),
                 "--no-approval" => cfg.no_approval = true,
+                "--idle-shutdown" => {
+                    let v = value("--idle-shutdown")?;
+                    cfg.idle_shutdown = v.parse::<u64>().map_err(|_| format!("--idle-shutdown: `{v}` is not a number"))?;
+                }
                 "--session-dir" => cfg.session_dir = Some(PathBuf::from(value("--session-dir")?)),
                 "--no-register" => cfg.register = false,
                 "-h" | "--help" => {
@@ -213,6 +228,7 @@ OPTIONS:
   --approval-extension <PATH>  Approval extension for pi children.
   --safe-tools <LIST>    Tools never needing approval (default read,grep,glob,ls,find,todo).
   --no-approval          Disable the permission approval flow entirely.
+  --idle-shutdown <SECS> Exit after SECS with no SSE clients (default 120; 0 = never).
   --session-dir <DIR> Where pi children store session files.
   -h, --help        This help.
 

@@ -107,6 +107,31 @@ async fn run(cfg: BridgeConfig) -> ExitCode {
         }
     }
 
+    // Idle shutdown: once a client has connected and then every SSE stream is gone for
+    // `--idle-shutdown` seconds, exit (the desktop closing drops its stream; a clientless
+    // bridge has nothing to serve). Disabled with `--idle-shutdown 0`.
+    if cfg.idle_shutdown > 0 {
+        let watch_state = state.clone();
+        let grace = std::time::Duration::from_secs(cfg.idle_shutdown);
+        tokio::spawn(async move {
+            let mut idle_since: Option<std::time::Instant> = None;
+            loop {
+                tokio::time::sleep(std::time::Duration::from_secs(15)).await;
+                let active = watch_state.active_streams.load(std::sync::atomic::Ordering::Relaxed);
+                let ever = watch_state.ever_connected.load(std::sync::atomic::Ordering::Relaxed);
+                if !ever || active > 0 {
+                    idle_since = None;
+                    continue;
+                }
+                let since = idle_since.get_or_insert_with(std::time::Instant::now);
+                if since.elapsed() >= grace {
+                    eprintln!("pi-bridge: no SSE clients for {}s, shutting down", grace.as_secs());
+                    std::process::exit(0);
+                }
+            }
+        });
+    }
+
     // Heartbeats keep every `/api/event` reader under the client's 25 s per-read idle limit.
     let heartbeat_state = state.clone();
     tokio::spawn(async move {

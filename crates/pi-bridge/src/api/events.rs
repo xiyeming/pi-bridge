@@ -21,9 +21,20 @@ use futures::StreamExt;
 
 use crate::state::AppState;
 
+/// Decrements the live-stream count on drop (covers every exit path of the SSE future).
+struct StreamGuard(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+impl Drop for StreamGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 pub async fn events(
     State(state): State<Arc<AppState>>,
 ) -> Sse<impl Stream<Item = Result<SseEvent, Infallible>>> {
+    state.active_streams.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    state.ever_connected.store(true, std::sync::atomic::Ordering::Relaxed);
+    let _guard = StreamGuard(state.active_streams.clone());
     let handshake = serde_json::to_string(&state.registry.hub.handshake()).unwrap_or_default();
     let records = state.registry.hub.subscribe();
     let mut shutdown = state.shutdown.clone();
