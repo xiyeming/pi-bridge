@@ -42,12 +42,14 @@ fn root_for(state: &AppState, location: &str) -> PathBuf {
     let canonical = std::fs::canonicalize(location)
         .map(|p| p.display().to_string())
         .unwrap_or_else(|_| location.to_owned());
-    // The project whose directory contains (or equals) the location.
+    // The project whose directory contains (or equals) the location. The separator is the
+    // platform's (`/` unix, `\` windows); canonical paths use it already.
+    let sep = std::path::MAIN_SEPARATOR;
     if let Some(project) = state
         .projects
         .list()
         .into_iter()
-        .filter(|p| canonical == p.directory || canonical.starts_with(&format!("{}/", p.directory)))
+        .filter(|p| canonical == p.directory || canonical.starts_with(&format!("{}{sep}", p.directory)))
         .max_by_key(|p| p.directory.len())
     {
         return PathBuf::from(project.directory);

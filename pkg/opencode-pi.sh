@@ -33,7 +33,12 @@ done
 log "启动 pi-bridge（项目: $PROJECT）…"
 mkdir -p "$STATE_DIR/opencode" "$(dirname "$SERVICE")"
 rm -f "$BRIDGE_LOG"
-setsid nohup "$PI_BRIDGE_BIN" --project "$PROJECT"     --session-dir "${XDG_STATE_HOME:-$HOME/.local/state}/pi-bridge/sessions"     > "$BRIDGE_LOG" 2>&1 < /dev/null &
+# setsid 是 Linux 的；macOS 用 nohup 即可让桥脱离终端存活。
+if command -v setsid >/dev/null 2>&1; then
+    setsid nohup "$PI_BRIDGE_BIN" --project "$PROJECT"         --session-dir "${XDG_STATE_HOME:-$HOME/.local/state}/pi-bridge/sessions"         > "$BRIDGE_LOG" 2>&1 < /dev/null &
+else
+    nohup "$PI_BRIDGE_BIN" --project "$PROJECT"         --session-dir "${XDG_STATE_HOME:-$HOME/.local/state}/pi-bridge/sessions"         > "$BRIDGE_LOG" 2>&1 < /dev/null &
+fi
 BRIDGE_PID=$!
 
 for _ in $(seq 1 50); do

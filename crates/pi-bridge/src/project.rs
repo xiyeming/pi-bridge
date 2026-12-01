@@ -74,7 +74,12 @@ impl ProjectRegistry {
     /// `.`/`..` don't make duplicates.
     pub fn resolve(&self, dir: &str) -> ProjectInfo {
         let canonical = std::fs::canonicalize(dir)
-            .map(|p| p.display().to_string())
+            .map(|p| {
+                let s = p.display().to_string();
+                // Windows canonicalize yields a \\?\ verbatim prefix; strip it so paths
+                // compare equal to the desktop's.
+                s.strip_prefix(r"\\?\").unwrap_or(&s).to_owned()
+            })
             .unwrap_or_else(|_| dir.to_owned());
         if let Ok(map) = self.by_dir.lock()
             && let Some(p) = map.get(&canonical)

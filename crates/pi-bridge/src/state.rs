@@ -239,16 +239,30 @@ Diagnostics go to stderr."
 }
 
 fn hostname() -> Option<String> {
-    #[cfg(unix)]
+    // Linux: /etc/hostname; macOS: `hostname` (no /etc/hostname); Windows: COMPUTERNAME.
+    #[cfg(target_os = "linux")]
     {
         std::fs::read_to_string("/etc/hostname")
             .ok()
             .map(|s| s.trim().to_owned())
             .filter(|s| !s.is_empty())
     }
-    #[cfg(not(unix))]
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("hostname")
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
+            .filter(|s| !s.is_empty())
+    }
+    #[cfg(windows)]
     {
         std::env::var("COMPUTERNAME").ok().filter(|s| !s.is_empty())
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+    {
+        None
     }
 }
 

@@ -21,6 +21,30 @@ use tokio::sync::broadcast;
 /// Output history cap per terminal (2 MiB, like the server's raw buffer).
 const OUTPUT_CAP: usize = 2 << 20;
 
+/// The platform's default shell when `$SHELL` is unset and none is requested.
+fn default_shell() -> String {
+    #[cfg(windows)]
+    {
+        // ConPTY hosts cmd or PowerShell; prefer PowerShell when present.
+        if std::path::Path::new(r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe").exists() {
+            return "powershell.exe".to_string();
+        }
+        "cmd.exe".to_string()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        // macOS's default shell since Catalina; bash is the fallback.
+        if std::path::Path::new("/bin/zsh").exists() {
+            return "/bin/zsh".to_string();
+        }
+        "/bin/bash".to_string()
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        "/bin/bash".to_string()
+    }
+}
+
 /// Strips zsh's PROMPT_SP end-of-line mark (a reverse-video `%`) from the output stream.
 ///
 /// zsh prints `%` + fill spaces + `\r \r` before each prompt; a terminal with deferred
@@ -137,7 +161,7 @@ impl PtyManager {
             .filter(|c| !c.is_empty())
             .map(str::to_owned)
             .or_else(|| std::env::var("SHELL").ok())
-            .unwrap_or_else(|| "/bin/bash".to_string());
+            .unwrap_or_else(default_shell);
         let mut cmd = CommandBuilder::new(&shell);
         for a in args {
             cmd.arg(a);
@@ -146,6 +170,7 @@ impl PtyManager {
         for (k, v) in env {
             cmd.env(k, v);
         }
+        #[cfg(unix)]
         cmd.env("TERM", "xterm-256color");
 
         let system = NativePtySystem::default();
