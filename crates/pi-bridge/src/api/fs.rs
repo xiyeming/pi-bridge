@@ -217,7 +217,9 @@ fn mime_of(path: &FsPath) -> &'static str {
         "json" => "application/json",
         "css" => "text/css",
         "js" | "mjs" => "text/javascript",
-        "html" | "htm" => "text/html",
+        // OpenCode serves HTML files as text/plain: the client's bytes() rejects text/html
+        // outright (it's the captive-portal tell — `http.rs` bytes()).
+        "html" | "htm" => "text/plain; charset=utf-8",
         "md" | "rs" | "py" | "ts" | "tsx" | "js_txt" | "toml" | "yaml" | "yml" | "sh" | "txt" | "log" | "xml" => "text/plain; charset=utf-8",
         _ => "application/octet-stream",
     }
