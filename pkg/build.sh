@@ -2,12 +2,13 @@
 # 准备打包二进制并构建 Arch 包
 set -euo pipefail
 
-OPEN_PI="$(cd "$(dirname "$0")/.." && pwd)"
-PKG="$OPEN_PI/pkg"
+# 本脚本在 pi-bridge/pkg/ 内
+PKG="$(cd "$(dirname "$0")" && pwd)"
+OPEN_PI="$(dirname "$(dirname "$PKG")")"
 mkdir -p "$PKG/bin"
 
 echo "==> 1/4 pi-bridge release"
-cd "$OPEN_PI/pi-bridge"
+cd "$(dirname "$PKG")"
 cargo build --release
 cp target/release/pi-bridge "$PKG/bin/"
 
