@@ -84,6 +84,8 @@ impl PermissionHub {
         }
         let id = format!("per_{}", Uuid::new_v4().simple());
         let (tx, rx) = oneshot::channel();
+        let display = friendly_input(tool, &input);
+        let resources = resources_of(tool, &input);
         {
             let Ok(mut pending) = self.inner.pending.lock() else {
                 return Decision::Reject { reason: "审批队列不可用".into() };
@@ -99,9 +101,9 @@ impl PermissionHub {
             "id": id,
             "sessionID": session,
             "action": tool,
-            "resources": resources_of(tool, &self.inner.pending.lock().ok().and_then(|p| p.get(&id).map(|x| x.input.clone())).unwrap_or_default()),
+            "resources": resources,
             "message": format!("pi 请求执行 {tool}"),
-            "metadata": { "input": self.inner.pending.lock().ok().and_then(|p| p.get(&id).map(|x| x.input.clone())).unwrap_or_default() },
+            "metadata": { "input": display },
         });
         on_ask(&id, tool, data);
 
@@ -154,6 +156,58 @@ impl PermissionHub {
 
 /// The resources list the approval card shows: the file a write touches, the command a bash
 /// runs, else the tool name itself.
+/// What the approval card shows (`metadata.input`). The desktop renders it as generic
+/// `key: value` lines and JSON-stringifies non-string values (`pending.rs parse_permission`),
+/// so pi's `edit` input (`{edits:[{oldText,newText}]}`) showed as one escaped JSON blob and
+/// `write` as a wall of content. Curate readable strings per tool; unknown tools pass through
+/// (bash's `{command}` already renders fine).
+fn friendly_input(tool: &str, input: &serde_json::Value) -> serde_json::Value {
+    fn clip(s: &str, n: usize) -> String {
+        if s.chars().count() > n { format!("{}…", s.chars().take(n).collect::<String>()) } else { s.to_owned() }
+    }
+    let path_of = |v: &serde_json::Value| {
+        ["filePath", "path", "file"].iter().find_map(|k| v.get(*k).and_then(|p| p.as_str())).map(str::to_owned)
+    };
+    let mut out = serde_json::Map::new();
+    match tool {
+        "edit" | "patch" => {
+            if let Some(path) = path_of(input) {
+                out.insert("file".into(), path.into());
+            }
+            if let Some(edits) = input.get("edits").and_then(|e| e.as_array()) {
+                out.insert("edits".into(), format!("{} 处修改", edits.len()).into());
+                for (i, edit) in edits.iter().take(3).enumerate() {
+                    let old = edit.get("oldText").and_then(|v| v.as_str()).unwrap_or("");
+                    let new = edit.get("newText").and_then(|v| v.as_str()).unwrap_or("");
+                    out.insert(format!("修改 {}", i + 1), format!("- {}
++ {}", clip(old, 300), clip(new, 300)).into());
+                }
+                if edits.len() > 3 {
+                    out.insert("…".into(), format!("还有 {} 处", edits.len() - 3).into());
+                }
+            } else {
+                // opencode 形（oldString/newString）原样可读
+                for k in ["oldString", "newString"] {
+                    if let Some(v) = input.get(k).and_then(|v| v.as_str()) {
+                        out.insert(k.into(), clip(v, 300).into());
+                    }
+                }
+            }
+        }
+        "write" => {
+            if let Some(path) = path_of(input) {
+                out.insert("file".into(), path.into());
+            }
+            if let Some(content) = input.get("content").and_then(|v| v.as_str()) {
+                out.insert("content".into(), format!("{} 行", content.lines().count()).into());
+                out.insert("preview".into(), clip(content, 400).into());
+            }
+        }
+        _ => {}
+    }
+    if out.is_empty() { input.clone() } else { serde_json::Value::Object(out) }
+}
+
 fn resources_of(tool: &str, input: &serde_json::Value) -> Vec<String> {
     let pick = |keys: &[&str]| {
         keys.iter()
@@ -170,4 +224,53 @@ fn resources_of(tool: &str, input: &serde_json::Value) -> Vec<String> {
     .into_iter()
     .chain(std::iter::once(tool.to_owned()))
     .collect()
+}
+
+#[cfg(test)]
+mod friendly_input_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn edit_becomes_readable_lines() {
+        let input = json!({
+            "path": "/src/main.rs",
+            "edits": [
+                { "oldText": "let a = 1;", "newText": "let a = 2;" },
+                { "oldText": "b()", "newText": "c()" },
+            ],
+        });
+        let out = friendly_input("edit", &input);
+        assert_eq!(out["file"], "/src/main.rs");
+        assert_eq!(out["edits"], "2 处修改");
+        assert!(out["修改 1"].as_str().unwrap().contains("- let a = 1;"));
+        assert!(out["修改 1"].as_str().unwrap().contains("+ let a = 2;"));
+        // 不再有 JSON 转义团
+        assert!(!out.to_string().contains("\\\"newText\\\""));
+    }
+
+    #[test]
+    fn write_summarizes_content() {
+        let input = json!({ "filePath": "/a.rs", "content": "l1\nl2\nl3" });
+        let out = friendly_input("write", &input);
+        assert_eq!(out["file"], "/a.rs");
+        assert_eq!(out["content"], "3 行");
+    }
+
+    #[test]
+    fn unknown_tools_pass_through() {
+        let input = json!({ "command": "ls" });
+        assert_eq!(friendly_input("bash", &input), input);
+    }
+
+    #[test]
+    fn long_edits_are_clipped_and_capped() {
+        let long = "x".repeat(1000);
+        let edits: Vec<_> = (0..5).map(|_| json!({ "oldText": long, "newText": "y" })).collect();
+        let out = friendly_input("edit", &json!({ "path": "/f", "edits": edits }));
+        assert_eq!(out["edits"], "5 处修改");
+        assert!(out.get("修改 3").is_some() && out.get("修改 4").is_none());
+        assert!(out["…"].as_str().unwrap().contains('2'));
+        assert!(out["修改 1"].as_str().unwrap().chars().count() < 700);
+    }
 }
