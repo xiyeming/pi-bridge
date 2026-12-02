@@ -1,7 +1,7 @@
 # Maintainer: xiyeming <xiyeming@users.noreply.github.com>
 pkgname=opencode-pi
 pkgver=0.1.0
-pkgrel=4
+pkgrel=5
 pkgdesc="opencode-rune 桌面 + pi-bridge：以 pi 为 agent 引擎的 AI 编码桌面（一键启动）"
 arch=('x86_64')
 url="https://github.com/xiyeming/pi-bridge"
