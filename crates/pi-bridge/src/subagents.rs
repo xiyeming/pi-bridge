@@ -266,6 +266,14 @@ pub fn messages_to_mirror(messages: &[Value], vid: &str) -> Vec<Value> {
     out
 }
 
+fn blocks_text(message: &Value) -> String {
+    message
+        .get("content")
+        .and_then(|c| c.as_array())
+        .map(|blocks| blocks.iter().filter_map(|b| b.get("text").and_then(|t| t.as_str())).collect::<Vec<_>>().join(""))
+        .unwrap_or_default()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -384,12 +392,4 @@ mod tests {
         assert!(text.contains("read"));
         assert!(text.contains("looking at fs.rs"));
     }
-}
-
-fn blocks_text(message: &Value) -> String {
-    message
-        .get("content")
-        .and_then(|c| c.as_array())
-        .map(|blocks| blocks.iter().filter_map(|b| b.get("text").and_then(|t| t.as_str())).collect::<Vec<_>>().join(""))
-        .unwrap_or_default()
 }

@@ -54,6 +54,11 @@ if [ -f "$PLAN_SRC" ] && [ -f "$PLAN_DST" ] && ! cmp -s "$PLAN_SRC" "$PLAN_DST";
     echo "==> 已同步方案文档副本 → pi-bridge/docs/pi-adaptation-plan.md"
 fi
 
+# 记录本次同步点（.github/workflows/upstream-radar.yml 以它为基准监测上游新提交）
+SYNCED_REV=$(git -C "$RUNE" rev-parse HEAD)
+echo "$SYNCED_REV" > "$(cd "$(dirname "$0")/.." && pwd)/UPSTREAM"
+echo "==> 已记录同步点 → pi-bridge/UPSTREAM ($SYNCED_REV)"
+
 echo "==> 5/5 完成。下一步："
 echo "    cargo build --profile release-thin -p opencode-desktop --no-default-features --features knobs"
 echo "    （然后 pkg/build.sh 重新打包）"

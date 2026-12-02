@@ -1,0 +1,79 @@
+# Upstream radar (docs/pi-adaptation-plan.md §4.2): every 6 h, diff anomalyco/opencode-rune's
+# dev branch against the rev this repo last synced to (recorded in UPSTREAM). When upstream
+# moved, open (or update) one tracking issue so the local sync run
+# (`scripts/sync-upstream.sh` + contract checks + repackage) doesn't get forgotten.
+#
+# The sync itself stays local: it needs the sibling opencode-rune checkout, the tree patches
+# and a full desktop rebuild — CI only watches and reminds.
+name: upstream-radar
+
+on:
+  schedule:
+    - cron: "17 */6 * * *"
+  workflow_dispatch:
+
+permissions:
+  issues: write
+
+jobs:
+  radar:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Read pinned upstream rev
+        id: pin
+        run: |
+          # UPSTREAM holds one line: the opencode-rune commit sha the bridge was last
+          # verified against (scripts/sync-upstream.sh refreshes it).
+          if [ -f UPSTREAM ]; then
+            echo "rev=$(head -1 UPSTREAM | tr -d '[:space:]')" >> "$GITHUB_OUTPUT"
+          else
+            echo "rev=" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Check upstream dev
+        id: check
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          LATEST=$(gh api repos/anomalyco/opencode-rune/commits/dev --jq .sha)
+          echo "latest=$LATEST" >> "$GITHUB_OUTPUT"
+          PINNED="${{ steps.pin.outputs.rev }}"
+          if [ -z "$PINNED" ]; then
+            echo "moved=unknown" >> "$GITHUB_OUTPUT"
+          elif [ "$PINNED" = "$LATEST" ]; then
+            echo "moved=no" >> "$GITHUB_OUTPUT"
+          else
+            COUNT=$(gh api "repos/anomalyco/opencode-rune/compare/$PINNED...$LATEST" --jq '.ahead_by' 2>/dev/null || echo '?')
+            echo "moved=yes" >> "$GITHUB_OUTPUT"
+            echo "count=$COUNT" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Open or update the tracking issue
+        if: steps.check.outputs.moved == 'yes'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          LATEST: ${{ steps.check.outputs.latest }}
+          COUNT: ${{ steps.check.outputs.count }}
+        run: |
+          TITLE="upstream: opencode-rune dev moved (+$COUNT)"
+          BODY="opencode-rune dev is now at \`$LATEST\` (+$COUNT since the pinned sync).
+
+          Local sync run:
+          \`\`\`sh
+          pi-bridge/scripts/sync-upstream.sh   # merge upstream + rune pin policy
+          # then: contract checks + rebuild + repackage (see README 上游同步)
+          \`\`\`"
+          EXISTING=$(gh issue list --search "upstream: opencode-rune dev moved" --state open --json number --jq '.[0].number')
+          if [ -n "$EXISTING" ]; then
+            gh issue comment "$EXISTING" --body "$BODY"
+          else
+            gh issue create --title "$TITLE" --body "$BODY"
+          fi
+
+      - name: Summary
+        run: |
+          echo "pinned: ${{ steps.pin.outputs.rev }}" >> "$GITHUB_STEP_SUMMARY"
+          echo "latest: ${{ steps.check.outputs.latest }}" >> "$GITHUB_STEP_SUMMARY"
+          echo "moved: ${{ steps.check.outputs.moved }}" >> "$GITHUB_STEP_SUMMARY"

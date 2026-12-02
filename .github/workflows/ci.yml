@@ -1,0 +1,73 @@
+# CI: every push/PR builds the bridge, runs clippy + unit tests, then boots a real
+# bridge and runs the black-box contract checks (scripts/contract-check.py) against it —
+# the same gate the upstream-sync flow relies on (docs/pi-adaptation-plan.md §4.4).
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: clippy
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: unit tests
+        run: cargo test
+
+  contract:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: build
+        run: cargo build
+
+      # The bridge boots and serves every contract-checked endpoint without pi (the model
+      # catalog degrades to empty); installing pi would exercise the catalog child too, but
+      # needs no API key either way — keep CI hermetic and skip it.
+      - name: start bridge
+        run: |
+          mkdir -p /tmp/ci-project
+          ./target/debug/pi-bridge \
+            --project /tmp/ci-project \
+            --password ci-contract \
+            --no-register --no-approval --idle-shutdown 0 \
+            --session-dir /tmp/ci-sessions \
+            > /tmp/pi-bridge.log 2>&1 &
+          for _ in $(seq 1 50); do
+            grep -q PI-BRIDGE-READY /tmp/pi-bridge.log && break
+            sleep 0.2
+          done
+          grep PI-BRIDGE-READY /tmp/pi-bridge.log
+
+      - name: contract checks
+        run: |
+          PORT=$(grep -o '127.0.0.1:[0-9]*' /tmp/pi-bridge.log | head -1 | cut -d: -f2)
+          python3 scripts/contract-check.py \
+            --url "http://127.0.0.1:$PORT" \
+            --password ci-contract
+
+      - name: bridge log on failure
+        if: failure()
+        run: cat /tmp/pi-bridge.log
