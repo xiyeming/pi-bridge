@@ -105,6 +105,7 @@ pub async fn start(State(state): State<Arc<AppState>>, Path(id): Path<String>, b
                 "time": { "created": created, "completed": completed },
             }));
         }
+        st.registry.persist_mirror(&sid);
         st.registry.hub.publish("shell.exited", json!({ "id": shell_id }));
         // Live timeline feedback: the finished-shell notice (`model/notice.rs` — description =
         // the command, `metadata.exit` decides failed styling). Refetches show the shell

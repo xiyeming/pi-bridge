@@ -386,9 +386,16 @@ impl Session {
                 message["files"] = serde_json::Value::Array(files.to_vec());
             }
             mirror.messages.push(message);
-            return true;
+        } else {
+            return false;
         }
-        false
+        // Never hold `meta` across persist_mirror: it locks meta itself (std Mutex isn't
+        // reentrant — the first version deadlocked the inbox test).
+        let sid = self.meta.lock().ok().map(|m| m.id.clone());
+        if let (Some(registry), Some(sid)) = (self.config_slot.lock().ok().and_then(|w| w.upgrade()), sid) {
+            registry.persist_mirror(&sid);
+        }
+        true
     }
 
     fn assistant_json(&self, inner: &SessionInner, id: &str, completed: bool) -> serde_json::Value {
@@ -584,6 +591,31 @@ impl Registry {
         self.session_dir.join("virtual").join(format!("{vid}.json"))
     }
 
+    /// Where a session's live mirror is persisted. The mirror is the display truth: its ids
+    /// (desktop-minted prompt ids adopted at send time) can't be reproduced by rebuilding from
+    /// the pi file, so a rebuild after restart minted NEW ids for the same messages and the
+    /// desktop's merge — keyed by id — showed both copies (the duplicated, half-broken image
+    /// message). Loading the persisted mirror keeps every id stable across restarts.
+    fn mirror_file(&self, sid: &str) -> PathBuf {
+        self.session_dir.join("mirrors").join(format!("{sid}.json"))
+    }
+
+    /// Persists a session's mirror (best effort; called at turn end and on user messages).
+    pub fn persist_mirror(&self, sid: &str) {
+        let Some(session) = self.session(sid) else { return };
+        if session.meta.lock().map(|m| m.parent.is_some()).unwrap_or(false) {
+            return; // virtual children persist via persist_virtual_transcript
+        }
+        let Ok(mirror) = session.mirror.lock() else { return };
+        let path = self.mirror_file(sid);
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        if let Ok(body) = serde_json::to_string(&mirror.messages) {
+            let _ = std::fs::write(path, body);
+        }
+    }
+
     /// Persists a virtual child's current mirror (best effort).
     fn persist_virtual_transcript(&self, vid: &str, session: &Session) {
         let Ok(mirror) = session.mirror.lock() else { return };
@@ -648,7 +680,29 @@ impl Registry {
                 None,
                 (!row.pi_path.is_empty()).then(|| PathBuf::from(&row.pi_path)),
             ));
-            if let Some(path) = session.pi_session_path() {
+            // The persisted mirror is authoritative (stable ids, shell notes, full history);
+            // the pi-file rebuild is the fallback for sessions that predate it.
+            let mirror_restored = std::fs::read_to_string(self.mirror_file(&row.id))
+                .ok()
+                .and_then(|text| serde_json::from_str::<Vec<serde_json::Value>>(&text).ok())
+                .filter(|messages| !messages.is_empty())
+                .map(|messages| {
+                    if let Ok(mut mirror) = session.mirror.lock() {
+                        mirror.messages = messages;
+                    }
+                })
+                .is_some();
+            if mirror_restored {
+                // The mirror's assistant messages carry their costs; sum them back.
+                let total: f64 = session
+                    .mirror
+                    .lock()
+                    .map(|m| m.messages.iter().filter_map(|msg| msg.get("cost").and_then(|c| c.as_f64())).sum())
+                    .unwrap_or(0.0);
+                if let Ok(mut cost) = session.cost.lock() {
+                    *cost = total;
+                }
+            } else if let Some(path) = session.pi_session_path() {
                 let found = session.rebuild_mirror_from_pi_file(&path);
                 if !found {
                     eprintln!("pi-bridge: pi session file missing for {}; transcript starts empty", row.id);
@@ -1397,6 +1451,7 @@ impl Registry {
             inner.live_assistant = None;
             inner.blocks.clear();
         }
+        self.persist_mirror(sid);
         let ty = if failed { "session.step.failed" } else { "session.step.ended" };
         if failed {
             data["error"] = serde_json::json!({ "message": error.clone().unwrap_or_default() });
@@ -1622,6 +1677,7 @@ impl Registry {
                     let _ = std::fs::remove_file(&path);
                 }
                 let _ = std::fs::remove_file(self.virtual_transcript_file(sid));
+                let _ = std::fs::remove_file(self.mirror_file(sid));
                 session.shutdown();
                 self.persist();
                 self.persist_inboxes();
@@ -1835,6 +1891,10 @@ impl Session {
         self.rebuild_mirror_from_pi_file(&src);
         if let Ok(mut meta) = self.meta.lock() {
             meta.revert_point = None;
+        }
+        let sid = self.meta.lock().ok().map(|m| m.id.clone());
+        if let (Some(registry), Some(sid)) = (self.config_slot.lock().ok().and_then(|w| w.upgrade()), sid) {
+            registry.persist_mirror(&sid);
         }
         Ok(())
     }
