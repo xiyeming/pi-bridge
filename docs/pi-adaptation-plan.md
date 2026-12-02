@@ -204,7 +204,7 @@ graph LR
 |---|---|---|
 | **M1 可聊天**（~1-2 周） | 桥骨架 + service.json 自动发现 + `/api/info` + `/api/project` + session CRUD + prompt/interrupt + SSE 8 个核心事件 + model 切换 | 桌面连接桥，单会话流式聊天、中断、换模型 |
 | **M2 可日常用** | fs 三件套、command 目录、compact、fork、**权限审批闭环**、多会话并行、`/api/config` | 日常编码工作流全程在桌面 UI 完成 |
-| **M3 完整功能** | ✅ pty/persistent-pty（终端面板 + PROMPT_SP `%` 剥离）、✅ form（pi 扩展 UI 对话框 ↔ 桌面问题 dock）、✅ media（工具结果图片附件）、✅ revert/树操作、✅ 权限审批；⏸ inbox/subagents 暂缓（见下） | 功能面与原 opencode server 对齐（除 automation 等） |
+| **M3 完整功能** | ✅ pty/persistent-pty、✅ form、✅ media、✅ revert/树操作、✅ 权限审批、✅ inbox 排队（桥侧 FIFO + SSE 全面）、✅ subagents 虚拟子会话（方案 A）、✅ 交互 shell（!命令）、✅ 提示附件（图片双向） | 功能面与原 opencode server 对齐（automation 已在 M4 落地） |
 
 **M3 暂缓项说明**：
 - **inbox**：opencode 的后台任务/排队通知概念，pi 无直接对应（pi 的 steering/follow-up 是会话内消息队列），映射价值低且语义不清 → 桥 404 优雅降级（桌面对应 UI 隐藏）。
@@ -270,6 +270,7 @@ open-pi/
 |---|---|---|
 | `project_sessions.invalidate()` + session.deleted 调用 | `features/workspace-tools/src/home_project_sessions.rs`、`apps/desktop/src/session/events/incoming.rs`（共 16 行） | **上游 Rune 移植缺陷**：官方 SolidJS 版删除会话时失效 `projectSessionsQuery`，Rune 版漏了——选中项目的会话缓存不被任何服务器事件失效，删除的行被缓存合并回首页列表。桥端已穷尽所有事件（deleted/created/archived/moved 均不触达该缓存；健康周期 503 方案与 SSE 事件投递竞态被否），唯一修复点在桌面侧。已提交上游 issue #1856 |
 | `REUSE_SERVER` 允许 release 模式 | `apps/desktop/src/workspace/servers/sidecar/mod.rs`（1 行） | 原逻辑 `reuse = !packaged && flag(...)` 使 release 构建忽略 `OPENCODE_DESKTOP_REUSE_SERVER`——打包分发的桌面无法收编自定义服务器（pi-bridge）而总是自 spawn。改为 `reuse = flag(...)`（opt-in 环境变量，release 同样生效），release 包的一键启动依赖此补丁 |
+| 文件选择器预填充（3 文件） | `features/files/src/code_paths.rs`、`apps/desktop/src/surfaces/files/mod.rs`、`plugins/file/panel.luau` | **上游 Rune 移植缺陷**：官方 `openPicker` 预填共享过滤器，Rune 版把过滤器拆成 Rust `FilesPane.filter` 与 Luau 插件自建 editor 两套状态——点击多重匹配的文件引用时，预填写进无人渲染的那个，用户看到空过滤器的文件树。补丁让 query 随 launcher 实例传递（`file:open:<query>`），Luau 面板按实例一次性 SetText。已提交上游 issue #2135 |
 | ~~rune pin 回退至 `8705dbea`~~ **已移除（2026-12-01）** | — | **rune 文本栈 CJK glyph 缺陷**（同文档常用汉字部分渲染为 tofu）曾需 pin 回退。bisect：`8705dbea`（好）↔ `13a562d9`（text refactor，坏）。已报 rune issue #3085；上游在 `13c24067` 前修复（实测同一会话中文全部正常）。现跟上游最新 pin，树回归**零侵入**。注意：上游新代码可能依赖更新的 rune feature（如 `x11`），pin 回退有编译不兼容风险——回归时优先找上游最新 rev 是否已修，回退是最后手段 |
 
 以下为原计划预计（未需要）：
