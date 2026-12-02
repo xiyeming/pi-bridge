@@ -159,6 +159,17 @@ pub async fn submit_prompt(
     let Some(text) = body.get("text").and_then(|t| t.as_str()) else {
         return api_error(StatusCode::UNPROCESSABLE_ENTITY, "prompt needs `text`");
     };
+    // Attachments (`Prompt.files`, `prompt.rs FileInput`): blobs ride as `data:` URLs. Images
+    // go to pi as ImageContent blocks (`rpc-commands.md` prompt.images); other blobs land in
+    // the tmp dir and are named on `Attached file:` lines so the model can read them.
+    let (images, extra_lines) = parse_prompt_files(&state, &body);
+    let text_owned;
+    let text = if extra_lines.is_empty() {
+        text
+    } else {
+        text_owned = format!("{text}\n{}", extra_lines.join("\n"));
+        &text_owned
+    };
 
     // The prompt body carries the desktop's message id (`prompt.rs:151`) and the response must
     // name the same id (`client.rs:362`), or the send counts as failed and the desktop retries —
@@ -180,7 +191,7 @@ pub async fn submit_prompt(
             let id = m.get("modelID").and_then(|v| v.as_str()).filter(|s| !s.is_empty())?;
             Some((provider.to_owned(), id.to_owned()))
         });
-        state.registry.queue_prompt(&id, crate::session::QueuedPrompt { id: message_id.clone(), text: text.to_owned(), model });
+        state.registry.queue_prompt(&id, crate::session::QueuedPrompt { id: message_id.clone(), text: text.to_owned(), model, images: images.clone() });
         return (StatusCode::OK, Json(json!({ "data": { "id": message_id } }))).into_response();
     }
 
@@ -220,7 +231,13 @@ pub async fn submit_prompt(
         return api_error(StatusCode::BAD_GATEWAY, "could not start the pi agent");
     };
     match pi
-        .request_with_timeout(serde_json::json!({ "type": "prompt", "message": text }), std::time::Duration::from_secs(60))
+        .request_with_timeout({
+            let mut cmd = serde_json::json!({ "type": "prompt", "message": text });
+            if !images.is_empty() {
+                cmd["images"] = serde_json::Value::Array(images.clone());
+            }
+            cmd
+        }, std::time::Duration::from_secs(60))
         .await
     {
         Ok(resp) if resp.success => {
@@ -231,7 +248,13 @@ pub async fn submit_prompt(
         // instead of failing — the desktop treats a rejected send as lost and retries forever.
         Ok(resp) if resp.error.as_deref().map(|e| e.contains("already processing")).unwrap_or(false) => {
             match pi
-                .request(serde_json::json!({ "type": "prompt", "message": text, "streamingBehavior": "steer" }))
+                .request({
+                    let mut cmd = serde_json::json!({ "type": "prompt", "message": text, "streamingBehavior": "steer" });
+                    if !images.is_empty() {
+                        cmd["images"] = serde_json::Value::Array(images.clone());
+                    }
+                    cmd
+                })
                 .await
             {
                 Ok(resp2) if resp2.success => {
@@ -578,6 +601,45 @@ pub async fn interrupt_session(State(state): State<Arc<AppState>>, Path(id): Pat
         Ok(_) => (StatusCode::OK, Json(json!({}))).into_response(),
         Err(e) => api_error(StatusCode::BAD_GATEWAY, &e),
     }
+}
+
+/// The desktop's prompt attachments (`Prompt.files`): data-URL images become pi ImageContent
+/// blocks, other data-URL blobs land under the tmp dir and come back as `Attached file:` lines.
+/// `file://`/`media:` URIs stay the server's own business (path attachments already ride in the
+/// text as `Attached file:` lines the desktop composed).
+fn parse_prompt_files(state: &AppState, body: &Value) -> (Vec<Value>, Vec<String>) {
+    use base64::Engine as _;
+    let mut images = Vec::new();
+    let mut lines = Vec::new();
+    let Some(files) = body.get("files").and_then(|f| f.as_array()) else { return (images, lines) };
+    for file in files {
+        let Some(rest) = file.get("uri").and_then(|u| u.as_str()).and_then(|u| u.strip_prefix("data:")) else { continue };
+        let Some((meta, data)) = rest.split_once(',') else { continue };
+        if !meta.ends_with(";base64") {
+            continue;
+        }
+        let mime = file
+            .get("mime")
+            .and_then(|m| m.as_str())
+            .filter(|m| !m.is_empty())
+            .map(str::to_owned)
+            .or_else(|| meta.strip_suffix(";base64").map(str::to_owned))
+            .unwrap_or_else(|| "application/octet-stream".into());
+        if mime.starts_with("image/") {
+            images.push(json!({ "type": "image", "data": data, "mimeType": mime }));
+            continue;
+        }
+        let name = file.get("name").and_then(|n| n.as_str()).unwrap_or("file");
+        let safe: String = name.chars().map(|c| if c.is_alphanumeric() || c == '.' || c == '-' || c == '_' { c } else { '_' }).collect();
+        let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(data) else { continue };
+        let dir = state.tmp_dir.join("attachments");
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join(format!("{}-{safe}", crate::session::new_id_pub("att")));
+        if std::fs::write(&path, bytes).is_ok() {
+            lines.push(format!("Attached file: {}", path.display()));
+        }
+    }
+    (images, lines)
 }
 
 /// `GET /api/session/{id}/inbox` — parked prompts (`Inbox::replace` reads `{id, type, payload,

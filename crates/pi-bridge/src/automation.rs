@@ -373,6 +373,7 @@ impl AutomationHub {
                             id: new_id_pub("msg_"),
                             text: prompt,
                             model: None,
+                            images: Vec::new(),
                         });
                         if registry.session(&sid).is_some_and(|s| !s.is_running()) {
                             registry.deliver_next_queued(&sid);

@@ -213,6 +213,9 @@ pub struct QueuedPrompt {
     pub text: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<(String, String)>,
+    /// pi ImageContent blocks (`{type:"image", data, mimeType}`) riding with the prompt.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<serde_json::Value>,
 }
 
 /// JSON messages for `GET /api/session/{id}/message`, chronological.
@@ -927,7 +930,11 @@ impl Registry {
                 return;
             };
             // A settled turn is idle, but a racing fresh prompt may have started one: steer then.
-            match pi.request_with_timeout(serde_json::json!({ "type": "prompt", "message": item.text }), std::time::Duration::from_secs(60)).await {
+            let mut cmd = serde_json::json!({ "type": "prompt", "message": item.text });
+            if !item.images.is_empty() {
+                cmd["images"] = serde_json::Value::Array(item.images.clone());
+            }
+            match pi.request_with_timeout(cmd, std::time::Duration::from_secs(60)).await {
                 Ok(resp) if resp.success => {}
                 Ok(resp) if resp.error.as_deref().map(|e| e.contains("already processing")).unwrap_or(false) => {
                     let _ = pi
@@ -2268,8 +2275,8 @@ mod subagent_lifecycle_tests {
 
         // Busy: a queued prompt parks (no bubble yet).
         session.inner.lock().unwrap().running = true;
-        reg.queue_prompt("ses_q", QueuedPrompt { id: "msg_q1".into(), text: "second".into(), model: None });
-        reg.queue_prompt("ses_q", QueuedPrompt { id: "msg_q2".into(), text: "third".into(), model: None });
+        reg.queue_prompt("ses_q", QueuedPrompt { id: "msg_q1".into(), text: "second".into(), model: None, images: Vec::new() });
+        reg.queue_prompt("ses_q", QueuedPrompt { id: "msg_q2".into(), text: "third".into(), model: None, images: Vec::new() });
         assert_eq!(session.inbox.lock().unwrap().len(), 2);
         assert!(!session.mirror.lock().unwrap().messages.iter().any(|m| m["id"] == "msg_q1"));
 
