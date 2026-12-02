@@ -16,7 +16,10 @@ set -euo pipefail
 #   8705dbea5c4a9adfd65772ea768e14fc0dda45ef（bisect 验证的无乱码回退点）
 GOOD_REV="8705dbea5c4a9adfd65772ea768e14fc0dda45ef"
 
-RUNE="$(cd "$(dirname "$0")/../.." && pwd)/opencode-rune"
+# 先解析自身仓库根（脚本随后会 cd 进 opencode-rune，届时相对 $0 会解析错位，
+# 曾把 UPSTREAM 写进 opencode-rune 树里）。
+BRIDGE_REPO="$(cd "$(dirname "$0")/.." && pwd)"
+RUNE="$(cd "$BRIDGE_REPO/.." && pwd)/opencode-rune"
 cd "$RUNE"
 
 # 默认跟随上游 pin（rune#3085 已修，新 rev 安全）。--pin-good 时强制 GOOD_REV（回归兜底）。
@@ -56,7 +59,7 @@ fi
 
 # 记录本次同步点（.github/workflows/upstream-radar.yml 以它为基准监测上游新提交）
 SYNCED_REV=$(git -C "$RUNE" rev-parse HEAD)
-echo "$SYNCED_REV" > "$(cd "$(dirname "$0")/.." && pwd)/UPSTREAM"
+echo "$SYNCED_REV" > "$BRIDGE_REPO/UPSTREAM"
 echo "==> 已记录同步点 → pi-bridge/UPSTREAM ($SYNCED_REV)"
 
 echo "==> 5/5 完成。下一步："
