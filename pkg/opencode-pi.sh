@@ -1,23 +1,44 @@
 #!/bin/bash
-# opencode-pi — 一键启动 pi-bridge + opencode-rune 桌面
+# opencode-pi — 一键启动 pi-bridge + opencode-rune 桌面（可选并存官方 opencode 后端）
 #
-# 流程：清场 → 启动桥 → 等注册就绪 → 启动桌面收编。
+# 流程：清场 → [可选] 启动官方 opencode serve → 启动桥 → 等注册就绪 → 启动桌面收编。
 # 桌面关闭后桥在空闲宽限期（默认 120s）后自动退出。
+#
+# 双后端（docs/dual-backend-plan.md）：
+#   opencode-pi --with-opencode [项目目录]   （或 OPENCODE_PI_WITH_OPENCODE=1）
+# 官方服务以固定端口+固定密码运行（不注册 service.json，不参与收编），
+# 在桌面 Settings › Servers › Add server 手动添加一次后永久可切换。
 
 set -euo pipefail
 
 PI_BRIDGE_BIN="${PI_BRIDGE_BIN:-/usr/bin/pi-bridge}"
 DESKTOP_BIN="${DESKTOP_BIN:-/usr/bin/opencode-desktop}"
-PROJECT="${1:-$HOME}"
 STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}"
 SERVICE="$STATE_DIR/opencode/service.json"
 BRIDGE_LOG="$STATE_DIR/opencode/pi-bridge.log"
+BACKEND_ENV="$STATE_DIR/opencode/opencode-backend.env"
+BACKEND_LOG="$STATE_DIR/opencode/opencode-serve.log"
+
+WITH_OPENCODE="${OPENCODE_PI_WITH_OPENCODE:-0}"
+PROJECT="$HOME"
+for arg in "$@"; do
+    case "$arg" in
+        --with-opencode) WITH_OPENCODE=1 ;;
+        -h|--help)
+            echo "用法: opencode-pi [--with-opencode] [项目目录]" >&2
+            echo "  --with-opencode  并存启动官方 opencode serve（桌面可双后端切换）" >&2
+            exit 0 ;;
+        *) PROJECT="$arg" ;;
+    esac
+done
 
 log() { echo "opencode-pi: $*" >&2; }
 
-# 0. 清场：杀掉所有竞争的 opencode serve（含 .exe）和已有桥实例，
-#    保证 service.json 无争夺、桥注册无冲突。
-for pat in 'opencode(\.exe)? serve' 'pi-bridge --project'; do
+# 0. 清场：杀掉竞争的桥实例，保证 service.json 无争夺。
+#    官方 opencode serve 只在未启用双后端时清理（启用时它是受管并存实例）。
+PATTERNS=('pi-bridge --project')
+[ "$WITH_OPENCODE" = "1" ] || PATTERNS+=('opencode(\.exe)? serve')
+for pat in "${PATTERNS[@]}"; do
     if pgrep -f "$pat" >/dev/null 2>&1; then
         log "清理已有进程: $pat"
         pkill -f "$pat" 2>/dev/null || true
@@ -25,9 +46,60 @@ for pat in 'opencode(\.exe)? serve' 'pi-bridge --project'; do
 done
 # 等被杀的进程真正消失（kill -9 后短暂僵尸会让桥的活进程检测误判）
 for _ in $(seq 1 20); do
-    pgrep -f 'opencode(\.exe)? serve' >/dev/null 2>&1 || pgrep -f 'pi-bridge --project' >/dev/null 2>&1 || break
+    alive=0
+    for pat in "${PATTERNS[@]}"; do
+        pgrep -f "$pat" >/dev/null 2>&1 && alive=1
+    done
+    [ "$alive" = "0" ] && break
     sleep 0.25
 done
+
+# 0.5 双后端：启动官方 opencode serve（固定端口 + 固定密码，不注册 service.json）
+if [ "$WITH_OPENCODE" = "1" ]; then
+    if ! command -v opencode >/dev/null 2>&1; then
+        log "警告：未找到 opencode CLI，跳过双后端（mise/npm 安装后重试）"
+    else
+        mkdir -p "$STATE_DIR/opencode"
+        # 密码与端口持久化：桌面保存的服务器条目跨重启有效。
+        if [ ! -f "$BACKEND_ENV" ]; then
+            umask 077
+            printf 'OPENCODE_BACKEND_PORT=%s\nOPENCODE_BACKEND_PASSWORD=%s\n' \
+                "4096" "$(head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n')" > "$BACKEND_ENV"
+            log "已生成双后端凭据: $BACKEND_ENV"
+        fi
+        # shellcheck disable=SC1090
+        . "$BACKEND_ENV"
+        BACKEND_URL="http://127.0.0.1:${OPENCODE_BACKEND_PORT}"
+        backend_ok() {
+            curl -sf -m 2 -u "opencode:${OPENCODE_BACKEND_PASSWORD}" "$BACKEND_URL/api/info" >/dev/null 2>&1
+        }
+        if backend_ok; then
+            log "官方 opencode serve 已在运行（$BACKEND_URL），直接复用"
+        else
+            if curl -sf -m 2 "$BACKEND_URL/api/info" >/dev/null 2>&1 || pgrep -f "opencode serve.*${OPENCODE_BACKEND_PORT}" >/dev/null 2>&1; then
+                log "警告：端口 ${OPENCODE_BACKEND_PORT} 被其他实例占用且凭据不符，双后端跳过"
+            else
+                log "启动官方 opencode serve（$BACKEND_URL）…"
+                if command -v setsid >/dev/null 2>&1; then
+                    setsid nohup env OPENCODE_SERVER_PASSWORD="$OPENCODE_BACKEND_PASSWORD" \
+                        opencode serve --hostname 127.0.0.1 --port "$OPENCODE_BACKEND_PORT" \
+                        > "$BACKEND_LOG" 2>&1 < /dev/null &
+                else
+                    nohup env OPENCODE_SERVER_PASSWORD="$OPENCODE_BACKEND_PASSWORD" \
+                        opencode serve --hostname 127.0.0.1 --port "$OPENCODE_BACKEND_PORT" \
+                        > "$BACKEND_LOG" 2>&1 < /dev/null &
+                fi
+                for _ in $(seq 1 40); do backend_ok && break; sleep 0.5; done
+                backend_ok || log "警告：官方 serve 就绪超时（日志: $BACKEND_LOG），双后端暂不可用"
+            fi
+        fi
+        if backend_ok; then
+            log "双后端就绪。桌面添加一次：Settings › Servers › Add server"
+            log "  地址: $BACKEND_URL"
+            log "  密码: $OPENCODE_BACKEND_PASSWORD"
+        fi
+    fi
+fi
 
 # 1. 启动 pi-bridge 并等待就绪
 log "启动 pi-bridge（项目: $PROJECT）…"
@@ -90,4 +162,9 @@ fi
 # 3. 启动 opencode-rune 桌面（REUSE_SERVER=1 收编桥）。
 #    桌面退出后，桥在空闲宽限期（--idle-shutdown，默认 120s）后自动退出。
 log "启动 opencode-rune 桌面…"
-exec env OPENCODE_DESKTOP_REUSE_SERVER=1 "$DESKTOP_BIN" "$@"
+# 只把非本脚本开关的参数透传给桌面。
+DESKTOP_ARGS=()
+for arg in "$@"; do
+    [ "$arg" = "--with-opencode" ] || DESKTOP_ARGS+=("$arg")
+done
+exec env OPENCODE_DESKTOP_REUSE_SERVER=1 "$DESKTOP_BIN" ${DESKTOP_ARGS:+"${DESKTOP_ARGS[@]}"}

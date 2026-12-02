@@ -88,6 +88,24 @@ opencode-pi ~/your-repo    # 桥在项目目录运行；不带参数则用 $HOME
 
 会话数据在持久目录（`~/.local/state/pi-bridge/sessions/`），关闭桌面**不丢数据**，下次启动完整恢复。桥日志在 `~/.local/state/opencode/pi-bridge.log`。
 
+### 双后端切换（pi ↔ 官方 opencode）
+
+桌面原生支持多服务器，可以让 pi-bridge 与官方 `opencode serve` 并存，在会话级自由切换：
+
+```sh
+opencode-pi --with-opencode        # 或 OPENCODE_PI_WITH_OPENCODE=1
+```
+
+启动器会以**固定端口 + 固定密码**拉起官方服务（默认 `127.0.0.1:4096`，凭据存于
+`~/.local/state/opencode/opencode-backend.env`，跨重启不变），且**不写 service.json**
+（不参与收编，与桥互不干扰）。首次使用在桌面添加一次：
+
+> Settings › Servers › Add server → 地址 `http://127.0.0.1:4096` + env 文件里的密码
+
+之后两个服务器并列：Home 聚合两边会话，新建会话时选后端，不同后端的会话可并排打开。
+注意：会话不跨后端迁移（存储各自独立）；官方后端的模型配置走它自己的
+`opencode.json`/auth。详见 [`docs/dual-backend-plan.md`](docs/dual-backend-plan.md)。
+
 ### 单独启动桥
 
 ```sh
