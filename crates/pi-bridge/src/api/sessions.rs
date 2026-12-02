@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use axum::{
-    extract::{Path, State},
+    extract::{Path, Query, State},
     http::StatusCode,
     response::{IntoResponse, Response},
     Json,
@@ -86,8 +86,35 @@ pub async fn delete_session(State(state): State<Arc<AppState>>, Path(id): Path<S
     }
 }
 
-pub async fn list_sessions(State(state): State<Arc<AppState>>) -> Json<Value> {
-    let sessions = state.registry.list();
+/// `GET /api/session` query params the desktop sends (`client.rs:582,605`,
+/// `inbox/model.rs:694`): `parentID` (`null` = root sessions only, an id = that session's
+/// direct children), `archived`, `order`, `limit`.
+#[derive(serde::Deserialize)]
+pub struct SessionListQuery {
+    #[serde(rename = "parentID")]
+    parent_id: Option<String>,
+    archived: Option<String>,
+    order: Option<String>,
+    limit: Option<usize>,
+}
+
+pub async fn list_sessions(State(state): State<Arc<AppState>>, Query(q): Query<SessionListQuery>) -> Json<Value> {
+    // The bridge has no archive: `archived=true` honestly answers an empty page.
+    if q.archived.as_deref() == Some("true") {
+        return Json(Value::Array(Vec::new()));
+    }
+    let mut sessions = state.registry.list();
+    match q.parent_id.as_deref() {
+        Some("null") => sessions.retain(|m| m.parent.is_none()),
+        Some(parent) => sessions.retain(|m| m.parent.as_deref() == Some(parent)),
+        None => {}
+    }
+    if q.order.as_deref() == Some("asc") {
+        sessions.reverse();
+    }
+    if let Some(limit) = q.limit {
+        sessions.truncate(limit);
+    }
     Json(Value::Array(sessions.iter().map(|m| session_json(&state, m)).collect()))
 }
 
@@ -534,6 +561,8 @@ fn session_json(state: &AppState, meta: &SessionMeta) -> Value {
         .unwrap_or(Value::Null);
     json!({
         "id": meta.id,
+        // `SessionInfo.parent` (`parse.rs:20`): set for subagent virtual sessions, null for roots.
+        "parentID": meta.parent,
         "projectID": state.projects.resolve(&meta.directory).id,
         "title": meta.title,
         "location": { "directory": meta.directory },

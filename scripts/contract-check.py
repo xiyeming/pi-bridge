@@ -178,6 +178,28 @@ def main():
     status, _, body = request(f"{base}/api/session?limit=120", password=pw)
     sessions = json.loads(body) if status == 200 else None
     check("/api/session -> 200 JSON array", status == 200 and isinstance(sessions, list))
+
+    # --- 6b. session list filters (client.rs:605 children(), inbox/model.rs:694) ------
+    # The desktop lists a session's subagent children via `?parentID=<id>` and root
+    # sessions via `?parentID=null`; every row carries `parentID` (parse.rs:20).
+    check("/api/session rows carry parentID key",
+          isinstance(sessions, list) and all("parentID" in s for s in sessions))
+    status, _, body = request(f"{base}/api/session?parentID=null", password=pw)
+    roots = json.loads(body) if status == 200 else None
+    check("?parentID=null -> only root sessions",
+          status == 200 and isinstance(roots, list) and all(s.get("parentID") is None for s in roots))
+    status, _, body = request(f"{base}/api/session?parentID=ses_nonexistent", password=pw)
+    children = json.loads(body) if status == 200 else None
+    check("?parentID=<unknown> -> empty array",
+          status == 200 and children == [])
+    # Child rows, when any exist, must name their parent and never appear under null.
+    if isinstance(sessions, list):
+        kids = [s for s in sessions if s.get("parentID")]
+        check("child rows excluded from ?parentID=null",
+              isinstance(roots, list) and all(k["id"] not in {r["id"] for r in roots} for k in kids))
+    status, _, body = request(f"{base}/api/session?archived=true", password=pw)
+    check("?archived=true -> empty array (no archive)",
+          status == 200 and json.loads(body) == [])
     status, _, _ = request(f"{base}/api/session/active", password=pw)
     check("/api/session/active -> 404 (none active)", status == 404, f"got {status}")
 

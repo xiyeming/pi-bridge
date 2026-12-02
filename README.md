@@ -52,6 +52,7 @@
 | **成本跟踪** | 会话成本从 pi 步进用量累计，`session.usage.updated` 实时推送，冷恢复重建累计值 |
 | **文件浏览** | `/api/fs/{list,find,read}`，按项目根 confinement 防越界 |
 | **删除同步** | 删除会话实时从桌面列表移除（含上游 Rune 缓存缺陷的补丁） |
+| **子代理会话** | pi-subagents 的子代理（single / workflow）合成为桌面子会话：运行胶囊、父时间线 task 行跳转、可打开的子 transcript（终态持久化，重启可回看） |
 
 ## 快速开始
 
@@ -201,8 +202,8 @@ scripts/dev-restart.sh               # 干净重启桥 + 桌面
 
 ## 状态
 
-- ✅ M0 连接面 / M1 聊天闭环 + 持久化 / M2 权限 + compact + fork + revert + fs + 模型目录 + 删除同步 / M3 form + pty + media + 命令列表 + 多项目 + VCS 审查 + 成本跟踪
-- ⏸ inbox / subagents：pi 无直接对应模型，桥 404 优雅降级（桌面对应 UI 自动隐藏）
+- ✅ M0 连接面 / M1 聊天闭环 + 持久化 / M2 权限 + compact + fork + revert + fs + 模型目录 + 删除同步 / M3 form + pty + media + 命令列表 + 多项目 + VCS 审查 + 成本跟踪 + 子代理虚拟会话
+- ⏸ inbox：pi 无直接对应模型，桥 404 优雅降级（桌面对应 UI 自动隐藏）
 - 契约自测 23 项全绿，`clippy` 零警告
 
 ## License

@@ -23,6 +23,7 @@ mod project;
 mod pty;
 mod session;
 mod state;
+mod subagents;
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -108,7 +109,11 @@ async fn run(cfg: BridgeConfig) -> ExitCode {
     }
     // The registration watchdog runs even when the initial register refused (a live
     // competitor owned service.json): once the competitor exits, the bridge takes over.
-    discovery::keep_registered(&state, shutdown_rx.clone());
+    // `--no-register` opts out entirely — otherwise a test bridge would fight the real one
+    // for service.json forever.
+    if cfg.register {
+        discovery::keep_registered(&state, shutdown_rx.clone());
+    }
 
     // Idle shutdown: once a client has connected and then every SSE stream is gone for
     // `--idle-shutdown` seconds, exit (the desktop closing drops its stream; a clientless

@@ -132,6 +132,10 @@ pub struct SessionMeta {
     pub model: Option<(String, String)>,
     /// Staged revert boundary (messageID): the desktop hides messages after it until commit.
     pub revert_point: Option<String>,
+    /// The parent session when this is a subagent's virtual session (`SessionInfo.parent`,
+    /// wire key `parentID`): the desktop lists children via `GET /api/session?parentID=…`,
+    /// shows them in the running-work capsule, and keeps them out of Home (`parent.is_none()`).
+    pub parent: Option<String>,
 }
 
 /// How a session spawns its pi children. The weak registry back-reference lets a cold start
@@ -189,6 +193,9 @@ struct SessionInner {
     compaction: Option<(String, String)>,
     /// usage of the live step.
     usage: Option<serde_json::Value>,
+    /// Running `subagent` tool calls: callId → its virtual children (vid, last known state).
+    /// Drives virtual-session creation and terminal `session.execution.*` transitions.
+    subagent_calls: HashMap<String, Vec<(String, crate::subagents::ChildState)>>,
 }
 
 /// JSON messages for `GET /api/session/{id}/message`, chronological.
@@ -251,6 +258,11 @@ impl Session {
     pub async fn ensure_live(&self) -> Result<PiRpc, String> {
         if let Some(pi) = self.pi() {
             return Ok(pi);
+        }
+        // Virtual subagent sessions have no pi child to (re)spawn: their transcript comes from
+        // the parent's `subagent` tool call, and prompting/interrupting them is meaningless.
+        if self.meta.lock().map(|m| m.parent.is_some()).unwrap_or(false) {
+            return Err("a subagent's session is driven by its parent; it takes no direct input".into());
         }
         let (args, env) = {
             let config = &self.config;
@@ -469,6 +481,9 @@ struct PersistedSession {
     model_provider: String,
     #[serde(default)]
     model_id: String,
+    /// Subagent virtual sessions keep their parent across restarts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    parent: Option<String>,
 }
 
 impl Registry {
@@ -505,6 +520,24 @@ impl Registry {
         self.session_dir.join("registry.json")
     }
 
+    /// Where a virtual subagent session's final transcript is kept (its mirror can't be
+    /// rebuilt from a pi session file the way real sessions' can).
+    fn virtual_transcript_file(&self, vid: &str) -> PathBuf {
+        self.session_dir.join("virtual").join(format!("{vid}.json"))
+    }
+
+    /// Persists a virtual child's current mirror (best effort).
+    fn persist_virtual_transcript(&self, vid: &str, session: &Session) {
+        let Ok(mirror) = session.mirror.lock() else { return };
+        let path = self.virtual_transcript_file(vid);
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        if let Ok(body) = serde_json::to_string(&mirror.messages) {
+            let _ = std::fs::write(path, body);
+        }
+    }
+
     /// Writes `<session_dir>/registry.json` (best effort; a failure only loses restores).
     pub fn persist(&self) {
         let Ok(sessions) = self.sessions.lock() else { return };
@@ -521,6 +554,7 @@ impl Registry {
                     pi_path: s.pi_session_path().map(|p| p.display().to_string()).unwrap_or_default(),
                     model_provider: meta.model.as_ref().map(|m| m.0.clone()).unwrap_or_default(),
                     model_id: meta.model.as_ref().map(|m| m.1.clone()).unwrap_or_default(),
+                    parent: meta.parent.clone(),
                 })
             })
             .collect();
@@ -550,6 +584,7 @@ impl Registry {
                     created_ms: row.created_ms,
                     model: (!row.model_provider.is_empty()).then(|| (row.model_provider.clone(), row.model_id.clone())),
                     revert_point: None,
+                    parent: row.parent.clone(),
                 },
                 config,
                 None,
@@ -559,6 +594,14 @@ impl Registry {
                 let found = session.rebuild_mirror_from_pi_file(&path);
                 if !found {
                     eprintln!("pi-bridge: pi session file missing for {}; transcript starts empty", row.id);
+                }
+            } else if row.parent.is_some() {
+                // A virtual subagent session: its transcript was persisted at finalization.
+                if let Ok(text) = std::fs::read_to_string(self.virtual_transcript_file(&row.id))
+                    && let Ok(messages) = serde_json::from_str::<Vec<serde_json::Value>>(&text)
+                    && let Ok(mut mirror) = session.mirror.lock()
+                {
+                    mirror.messages = messages;
                 }
             }
             if let Ok(mut sessions) = self.sessions.lock() {
@@ -593,6 +636,7 @@ impl Registry {
             created_ms: now_ms(),
             model: None,
             revert_point: None,
+            parent: None,
         };
         let session = Arc::new(Session::new(meta.clone(), config, Some(pi.clone()), None));
         session.set_registry(Arc::downgrade(self));
@@ -600,6 +644,180 @@ impl Registry {
         self.wire_events(&meta.id, &pi);
         self.persist();
         Ok(session)
+    }
+
+    /// Returns the virtual session for a subagent child, creating it on first sight. Virtual
+    /// sessions have no pi child: their transcript is synthesized from the `subagent` tool's
+    /// structured progress (`subagents.rs`) and their lifecycle from `session.execution.*`
+    /// events published by [`Registry::sync_subagent_children`].
+    fn ensure_virtual_session(self: &Arc<Self>, parent_sid: &str, vid: &str, title: &str, agent: &str) -> Option<(Arc<Session>, bool)> {
+        if let Some(existing) = self.session(vid) {
+            return Some((existing, false));
+        }
+        let parent = self.session(parent_sid)?;
+        let parent_meta = parent.meta.lock().ok()?.clone();
+        let meta = SessionMeta {
+            id: vid.to_owned(),
+            title: title.to_owned(),
+            directory: parent_meta.directory.clone(),
+            project_id: String::new(),
+            agent: agent.to_owned(),
+            created_ms: now_ms(),
+            model: None,
+            revert_point: None,
+            parent: Some(parent_sid.to_owned()),
+        };
+        let session = Arc::new(Session::new(meta, self.session_config(), None, None));
+        session.set_registry(Arc::downgrade(self));
+        self.sessions.lock().ok()?.insert(vid.to_owned(), session.clone());
+        self.persist();
+        Some((session, true))
+    }
+
+    /// Reconciles the virtual children of one `subagent` tool call with a fresh `details`
+    /// snapshot: creates sessions for new children (`session.created` + `execution.started`),
+    /// refreshes running transcripts, publishes terminal transitions, and links the parent's
+    /// tool part to the first child (`metadata.sessionID`, what the desktop's task row opens).
+    fn sync_subagent_children(self: &Arc<Self>, parent_sid: &str, call_id: &str, details: &serde_json::Value) {
+        let rows = crate::subagents::rows_from_details(details);
+        if rows.is_empty() {
+            return;
+        }
+        let Some(parent) = self.session(parent_sid) else { return };
+        for (n, row) in rows.iter().enumerate() {
+            let vid = crate::subagents::virtual_id(parent_sid, call_id, &row.key);
+            let Some((child, created)) = self.ensure_virtual_session(parent_sid, &vid, &row.label, &row.agent) else { continue };
+            if created {
+                // `publish(&vid, …)` stamps sessionID=vid; the desktop's `apply_created` reads
+                // the child id from there and the parent from `data.parentID`.
+                self.publish(&vid, "session.created", serde_json::json!({
+                    "parentID": parent_sid,
+                    "title": row.label,
+                }));
+                self.publish(&vid, "session.execution.started", serde_json::json!({}));
+                // The desktop's task row opens the child named by `metadata.sessionID`
+                // (`model::subagent_session`); only the first child links (one row, one target).
+                if n == 0
+                    && let Ok(mut mirror) = parent.mirror.lock()
+                    && let Some((part, _)) = mirror.tool_parts.iter_mut().find(|(p, _)| {
+                        p.as_ref().and_then(|p| p.get("id")).and_then(|i| i.as_str()) == Some(call_id)
+                    })
+                    && let Some(part) = part.as_mut()
+                {
+                    part["state"]["metadata"]["sessionID"] = serde_json::Value::String(vid.clone());
+                }
+            }
+            // Refresh the running view (cheap: one synthetic message, replaced at the end).
+            if !row.state.terminal()
+                && let Ok(mut mirror) = child.mirror.lock()
+            {
+                let created_ms = child.meta.lock().map(|m| m.created_ms).unwrap_or_else(|_| now_ms());
+                *mirror = TranscriptMirror { messages: crate::subagents::running_mirror(row, &vid, created_ms), tool_parts: Vec::new() };
+            }
+            // Terminal transition: publish exactly once per child.
+            let previous = parent
+                .inner
+                .lock()
+                .ok()
+                .and_then(|mut inner| {
+                    let calls = &mut inner.subagent_calls;
+                    let entry = calls.entry(call_id.to_owned()).or_default();
+                    let prev = entry.iter().find(|(v, _)| v == &vid).map(|(_, s)| *s);
+                    match prev {
+                        Some(_) => {
+                            for slot in entry.iter_mut() {
+                                if slot.0 == vid {
+                                    slot.1 = row.state;
+                                }
+                            }
+                        }
+                        None => entry.push((vid.clone(), row.state)),
+                    }
+                    prev
+                });
+            if row.state.terminal() && previous != Some(row.state) {
+                let ty = match row.state {
+                    crate::subagents::ChildState::Completed => "session.execution.succeeded",
+                    crate::subagents::ChildState::Failed => "session.execution.failed",
+                    _ => "session.execution.interrupted",
+                };
+                // An object, not Null: `publish` stamps sessionID into object data only.
+                self.publish(&vid, ty, serde_json::json!({}));
+            }
+        }
+    }
+
+    /// Finalizes a `subagent` tool call: every child still marked running settles (the tool
+    /// ended, so nothing is), and the final transcripts replace the synthesized running views —
+    /// from the child's own pi session file when one was reported (highest fidelity), else
+    /// from `results[].messages`.
+    fn finish_subagent_call(self: &Arc<Self>, parent_sid: &str, call_id: &str, result: &serde_json::Value, is_error: bool) {
+        let children = self
+            .session(parent_sid)
+            .and_then(|parent| parent.inner.lock().ok().and_then(|mut inner| inner.subagent_calls.remove(call_id)))
+            .unwrap_or_default();
+        let details = result.get("details").cloned().unwrap_or(serde_json::Value::Null);
+        let rows = crate::subagents::rows_from_details(&details);
+        let results = details.get("results").and_then(|r| r.as_array()).cloned().unwrap_or_default();
+        for (vid, last) in &children {
+            let row = rows.iter().find(|r| crate::subagents::virtual_id(parent_sid, call_id, &r.key) == *vid);
+            let state = if last.terminal() {
+                *last
+            } else if is_error {
+                crate::subagents::ChildState::Failed
+            } else {
+                row.map(|r| r.state).filter(|s| s.terminal()).unwrap_or(crate::subagents::ChildState::Completed)
+            };
+            if let Some(child) = self.session(vid) {
+                // Final transcript: session file > results[].messages > keep the running view.
+                let rebuilt = row
+                    .and_then(|r| r.session_file.as_ref())
+                    .map(std::path::PathBuf::from)
+                    .filter(|p| p.exists())
+                    .map(|path| child.rebuild_mirror_from_pi_file(&path))
+                    .unwrap_or(false);
+                if !rebuilt
+                    && let Some(messages) = results.iter().find_map(|r| r.get("messages").and_then(|m| m.as_array()))
+                    && let Ok(mut mirror) = child.mirror.lock()
+                {
+                    *mirror = TranscriptMirror { messages: crate::subagents::messages_to_mirror(messages, vid), tool_parts: Vec::new() };
+                }
+            }
+            if !last.terminal() {
+                let ty = match state {
+                    crate::subagents::ChildState::Completed => "session.execution.succeeded",
+                    crate::subagents::ChildState::Failed => "session.execution.failed",
+                    _ => "session.execution.interrupted",
+                };
+                self.publish(vid, ty, serde_json::json!({}));
+            }
+            if let Some(child) = self.session(vid) {
+                // No better transcript materialized (e.g. the tool errored before any child
+                // output): replace the "(running…)" view with an honest terminal note.
+                let stale = child
+                    .mirror
+                    .lock()
+                    .ok()
+                    .and_then(|m| m.messages.first().and_then(|msg| msg.get("id")).and_then(|i| i.as_str()).map(|i| i.ends_with("_live")))
+                    .unwrap_or(false);
+                if stale
+                    && let Ok(mut mirror) = child.mirror.lock()
+                    && let Some(msg) = mirror.messages.first_mut()
+                {
+                    let note = match state {
+                        crate::subagents::ChildState::Completed => "(finished)",
+                        crate::subagents::ChildState::Failed => "(failed — see the tool result in the parent session)",
+                        _ => "(stopped)",
+                    };
+                    let text = msg.pointer("/content/0/text").and_then(|t| t.as_str()).unwrap_or("").to_owned();
+                    let text = text.replace("(running…)", note);
+                    let text = if text.contains(note) { text } else { format!("{text}\n\n{note}") };
+                    msg["content"][0]["text"] = serde_json::Value::String(text);
+                }
+                self.persist_virtual_transcript(vid, &child);
+            }
+        }
+        self.persist();
     }
 
     /// Wires one child's stdout into the registry's event loop.
@@ -865,6 +1083,11 @@ impl Registry {
             "name": name,
             "state": { "status": "running", "input": args.clone(), "metadata": {} },
         });
+        if name == "subagent"
+            && let Ok(mut inner) = session.inner.lock()
+        {
+            inner.subagent_calls.entry(call_id.clone()).or_default();
+        }
         if let Ok(mut mirror) = session.mirror.lock() {
             mirror.tool_parts.push((Some(part), mid.clone()));
         }
@@ -880,23 +1103,56 @@ impl Registry {
             inner.tool_owner.get(call_id).cloned().or_else(|| inner.live_assistant.clone())
         });
         let Some(mid) = mid else { return };
+        let tracked = session.inner.lock().ok().is_some_and(|inner| inner.subagent_calls.contains_key(call_id));
         let output = text_of(record.get("partialResult"));
+        // The live tool part's metadata comes from these events (the mirror only serves
+        // refetches), so the first virtual child is linked here too.
+        let session_link = tracked
+            .then(|| {
+                record
+                    .pointer("/partialResult/details")
+                    .map(crate::subagents::rows_from_details)
+                    .and_then(|rows| rows.first().map(|r| crate::subagents::virtual_id(sid, call_id, &r.key)))
+            })
+            .flatten();
+        let metadata = match &session_link {
+            Some(vid) => serde_json::json!({ "output": output, "sessionID": vid }),
+            None => serde_json::json!({ "output": output }),
+        };
         self.publish(sid, "session.tool.progress", serde_json::json!({
-            "assistantMessageID": mid, "id": call_id, "metadata": { "output": output },
+            "assistantMessageID": mid, "id": call_id, "metadata": metadata,
         }));
+        if tracked
+            && let Some(details) = record.pointer("/partialResult/details")
+        {
+            self.sync_subagent_children(sid, call_id, details);
+        }
     }
 
     fn on_tool_end(self: &Arc<Self>, sid: &str, record: &serde_json::Value) {
         let Some(session) = self.session(sid) else { return };
         let Some(call_id) = record.get("toolCallId").and_then(|v| v.as_str()) else { return };
         let is_error = record.get("isError").and_then(|v| v.as_bool()).unwrap_or(false);
+        let tracked = session.inner.lock().ok().is_some_and(|inner| inner.subagent_calls.contains_key(call_id));
         let (mid, metadata, content) = {
             let output = text_of(record.get("result"));
             let content = content_of(record.get("result"));
             let mid = session.inner.lock().ok().and_then(|inner| {
                 inner.tool_owner.get(call_id).cloned().or_else(|| inner.live_assistant.clone())
             });
-            (mid, serde_json::json!({ "output": output }), content)
+            let metadata = if tracked {
+                let link = record
+                    .pointer("/result/details")
+                    .map(crate::subagents::rows_from_details)
+                    .and_then(|rows| rows.first().map(|r| crate::subagents::virtual_id(sid, call_id, &r.key)));
+                match link {
+                    Some(vid) => serde_json::json!({ "output": output, "sessionID": vid }),
+                    None => serde_json::json!({ "output": output }),
+                }
+            } else {
+                serde_json::json!({ "output": output })
+            };
+            (mid, metadata, content)
         };
         let Some(mid) = mid else { return };
         if let Ok(mut mirror) = session.mirror.lock() {
@@ -923,6 +1179,10 @@ impl Registry {
         };
         data["assistantMessageID"] = serde_json::Value::String(mid);
         self.publish(sid, ty, data);
+        if tracked {
+            let null = serde_json::Value::Null;
+            self.finish_subagent_call(sid, call_id, record.get("result").unwrap_or(&null), is_error);
+        }
     }
 
     fn on_turn_end(self: &Arc<Self>, sid: &str, _record: &serde_json::Value) {
@@ -983,7 +1243,9 @@ impl Registry {
             ("session.execution.succeeded", serde_json::Value::Null)
         };
         let event_id = format!("evt_{}", Uuid::new_v4().simple());
-        let mut data = serde_json::json!({ "eventID": event_id });
+        // `sessionID` is required: the desktop attributes the event by `data.sessionID`
+        // (`events/mod.rs:355`) — without it the session never leaves its running set.
+        let mut data = serde_json::json!({ "eventID": event_id, "sessionID": sid });
         if !reason.is_null() {
             data["reason"] = reason;
         }
@@ -1133,12 +1395,32 @@ impl Registry {
     /// Removes a session, kills its pi child and deletes the pi session file
     /// (`DELETE /api/session/{id}` — opencode semantics: deleting removes the stored session).
     pub fn remove_session(&self, sid: &str) -> Result<(), String> {
-        let session = self.sessions.lock().map_err(|_| "registry poisoned")?.remove(sid);
+        let (session, children) = {
+            let mut sessions = self.sessions.lock().map_err(|_| "registry poisoned")?;
+            let session = sessions.remove(sid);
+            // Deleting a parent takes its virtual subagent sessions with it (the desktop
+            // cascades the same way, `incoming.rs apply_deleted`).
+            let children: Vec<String> = sessions
+                .values()
+                .filter_map(|s| {
+                    let meta = s.meta.lock().ok()?;
+                    (meta.parent.as_deref() == Some(sid)).then(|| meta.id.clone())
+                })
+                .collect();
+            for vid in &children {
+                sessions.remove(vid);
+            }
+            (session, children)
+        };
+        for vid in &children {
+            let _ = std::fs::remove_file(self.virtual_transcript_file(vid));
+        }
         match session {
             Some(session) => {
                 if let Some(path) = session.pi_session_path() {
                     let _ = std::fs::remove_file(&path);
                 }
+                let _ = std::fs::remove_file(self.virtual_transcript_file(sid));
                 session.shutdown();
                 self.persist();
                 Ok(())
@@ -1457,6 +1739,7 @@ impl Session {
             created_ms: now_ms(),
             model: parent_meta.model.clone(),
             revert_point: None,
+            parent: None,
         };
         let _ = &parent_meta;
         let session = Arc::new(Session::new(meta.clone(), self.config.clone(), None, Some(dest.clone())));
@@ -1677,4 +1960,149 @@ fn text_of(value: Option<&serde_json::Value>) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod subagent_lifecycle_tests {
+    //! The virtual-subagent pipeline end to end, without a pi child: synthetic
+    //! `tool_execution_*` records drive the same handlers the event loop calls.
+    use super::*;
+    use crate::subagents::ChildState;
+
+    fn test_registry() -> Arc<Registry> {
+        let dir = std::env::temp_dir().join(format!("pi-bridge-test-{}", Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        Registry::new(
+            Hub::new(),
+            "pi".into(),
+            dir.clone(),
+            dir,
+            None,
+            "http://127.0.0.1:1".into(),
+            "token".into(),
+            "read".into(),
+        )
+    }
+
+    fn add_parent(reg: &Arc<Registry>, sid: &str) {
+        let meta = SessionMeta {
+            id: sid.into(),
+            title: "parent".into(),
+            directory: reg.cwd.display().to_string(),
+            project_id: String::new(),
+            agent: "build".into(),
+            created_ms: now_ms(),
+            model: None,
+            revert_point: None,
+            parent: None,
+        };
+        let session = Arc::new(Session::new(meta, reg.session_config(), None, None));
+        session.set_registry(Arc::downgrade(reg));
+        session.inner.lock().unwrap().live_assistant = Some("msg_live".into());
+        reg.sessions.lock().unwrap().insert(sid.into(), session);
+    }
+
+    fn single_update(call: &str, status: &str) -> serde_json::Value {
+        serde_json::json!({
+            "toolCallId": call,
+            "partialResult": {
+                "content": [{ "type": "text", "text": "working" }],
+                "details": {
+                    "mode": "single",
+                    "progress": [{ "index": 0, "agent": "scout", "sessionName": "ping", "status": status,
+                                   "recentOutput": ["…"], "toolCount": 1, "durationMs": 1500 }],
+                    "results": [],
+                },
+            },
+        })
+    }
+
+    #[test]
+    fn subagent_call_creates_and_settles_virtual_child() {
+        let reg = test_registry();
+        add_parent(&reg, "ses_p");
+        let call = "tool_abc";
+        let vid = crate::subagents::virtual_id("ses_p", call, "0");
+
+        reg.on_tool_start("ses_p", &serde_json::json!({ "toolCallId": call, "toolName": "subagent", "args": { "agent": "scout" } }));
+        reg.on_tool_update("ses_p", &single_update(call, "running"));
+
+        // The virtual child exists, points at its parent, and shows the running view.
+        let child = reg.session(&vid).expect("virtual child session");
+        assert_eq!(child.meta.lock().unwrap().parent.as_deref(), Some("ses_p"));
+        {
+            let mirror = child.mirror.lock().unwrap();
+            assert_eq!(mirror.messages.len(), 1);
+            assert!(mirror.messages[0]["id"].as_str().unwrap().ends_with("_live"));
+        }
+        // The parent's tool part links the child (`metadata.sessionID`).
+        {
+            let parent = reg.session("ses_p").unwrap();
+            let mirror = parent.mirror.lock().unwrap();
+            let part = mirror.tool_parts.iter().find_map(|(p, _)| p.clone()).expect("tool part");
+            assert_eq!(part["state"]["metadata"]["sessionID"].as_str(), Some(vid.as_str()));
+        }
+
+        // Terminal update, then the tool ends with the child's full messages.
+        reg.on_tool_update("ses_p", &single_update(call, "completed"));
+        reg.on_tool_end("ses_p", &serde_json::json!({
+            "toolCallId": call,
+            "isError": false,
+            "result": {
+                "content": [{ "type": "text", "text": "PONG" }],
+                "details": {
+                    "mode": "single",
+                    "progress": [{ "index": 0, "agent": "scout", "sessionName": "ping", "status": "completed" }],
+                    "results": [{ "messages": [
+                        { "role": "user", "content": [{ "type": "text", "text": "say PONG" }], "timestamp": 1 },
+                        { "role": "assistant", "content": [{ "type": "text", "text": "PONG" }], "timestamp": 2 },
+                    ]}],
+                },
+            },
+        }));
+
+        // Final transcript replaced the running view; tracking state is gone.
+        {
+            let mirror = child.mirror.lock().unwrap();
+            assert_eq!(mirror.messages.len(), 2);
+            assert_eq!(mirror.messages[1]["content"][0]["text"], "PONG");
+        }
+        assert!(reg.session("ses_p").unwrap().inner.lock().unwrap().subagent_calls.is_empty());
+        // The transcript was persisted for restart recovery.
+        assert!(reg.virtual_transcript_file(&vid).exists());
+        // A virtual session refuses to spawn a pi child.
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        assert!(rt.block_on(child.ensure_live()).is_err());
+        // Deleting the parent cascades the child away.
+        reg.remove_session("ses_p").unwrap();
+        assert!(reg.session(&vid).is_none());
+        assert!(!reg.virtual_transcript_file(&vid).exists());
+    }
+
+    #[test]
+    fn workflow_children_each_get_a_session() {
+        let reg = test_registry();
+        add_parent(&reg, "ses_w");
+        let call = "tool_wf";
+        reg.on_tool_start("ses_w", &serde_json::json!({ "toolCallId": call, "toolName": "subagent", "args": {} }));
+        reg.on_tool_update("ses_w", &serde_json::json!({
+            "toolCallId": call,
+            "partialResult": { "details": {
+                "mode": "workflow",
+                "runId": "wf-1",
+                "workflowChildren": { "children": [
+                    { "childId": "build", "state": "completed", "agent": "builder" },
+                    { "childId": "test", "state": "running", "agent": "tester" },
+                ]},
+            }},
+        }));
+        let build = reg.session(&crate::subagents::virtual_id("ses_w", call, "build")).expect("build child");
+        let test = reg.session(&crate::subagents::virtual_id("ses_w", call, "test")).expect("test child");
+        assert_eq!(build.meta.lock().unwrap().parent.as_deref(), Some("ses_w"));
+        assert_eq!(test.meta.lock().unwrap().parent.as_deref(), Some("ses_w"));
+        let states = reg.session("ses_w").unwrap().inner.lock().unwrap().subagent_calls.get(call).cloned().unwrap();
+        assert_eq!(states.len(), 2);
+        assert!(states.iter().any(|(_, s)| *s == ChildState::Completed));
+        assert!(states.iter().any(|(_, s)| *s == ChildState::Running));
+    }
 }
