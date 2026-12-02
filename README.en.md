@@ -52,6 +52,12 @@
 | **Cost tracking** | Session costs accumulate from pi step usages, stream live via `session.usage.updated`, and restore on cold start |
 | **File browsing** | `/api/fs/{list,find,read}` with per-project-root confinement |
 | **Delete sync** | Deleted sessions leave the desktop list in real time (includes a patch for an upstream Rune cache gap) |
+| **Subagent sessions** | pi-subagents children (single / workflow) become desktop child sessions: running capsule, task-row jump from the parent timeline, openable transcripts (persisted, restart-safe) |
+| **Queued prompts (inbox)** | `delivery:"queue"` prompts park in a visible queue while a turn runs: desktop queue UI, cancel / switch to steer, drained one per settled turn, persisted |
+| **Interactive shells (!cmd)** | `!cmd` runs pi's native bash (output joins the context); running-work capsule, paged output reads, transcript shell notes, completion notices |
+| **Automations** | `/automation` in a session creates scheduled prompts / shell commands (injected `automation` tool); at / every / cron triggers; busy targets queue via the inbox; desktop list with pause / resume / delete |
+| **Prompt attachments** | Images ride pi's `prompt.images` and stay in the transcript (`files` on user messages) — they survive restarts and refetches |
+| **Dual-backend** | The launcher runs the official `opencode serve` alongside the bridge by default: two servers coexist in the desktop, pick a backend per session |
 
 ## Quick start
 
@@ -76,11 +82,14 @@ opencode-pi ~/your-repo    # the bridge runs in the project dir; defaults to $HO
 
 Launcher flow:
 
-1. Competition cleanup: kills any official `opencode serve` that would hijack `service.json`
-2. Checks whether the bridge is running (reuses it; otherwise starts it and waits for `PI-BRIDGE-READY`)
-3. Registration check: `service.json` must point at this bridge (if hijacked → restarts the bridge to re-register)
-4. Launches the opencode-rune desktop (`OPENCODE_DESKTOP_REUSE_SERVER=1` adopts the bridge)
-5. Desktop exits → the bridge exits with it
+1. Competition cleanup (competing bridges; the official `opencode serve` it manages is left alone)
+2. Dual-backend (default): starts the official `opencode serve` on a fixed port with a persisted password (`~/.local/state/opencode/opencode-backend.env`) — no `service.json` registration, so it never fights the bridge. `--no-opencode` (or `OPENCODE_PI_WITH_OPENCODE=0`) opts out
+3. Starts the bridge and waits for `PI-BRIDGE-READY`
+4. Registration check: `service.json` must point at this bridge
+5. Launches the opencode-rune desktop (`OPENCODE_DESKTOP_REUSE_SERVER=1` adopts the bridge)
+6. Desktop exits → the bridge exits with it (never mid-turn: running turns keep it alive)
+
+For the second backend, add it once in the desktop: Settings › Servers › Add server → `http://127.0.0.1:4096` + the password from `opencode-backend.env`. Both backends then coexist — Home lists sessions from each and new sessions pick their backend (see [`docs/dual-backend-plan.md`](docs/dual-backend-plan.md)).
 
 Session data lives in a persistent directory (`~/.local/state/pi-bridge/sessions/`), so closing the desktop **never loses data** — the next launch resumes everything. Bridge logs: `~/.local/state/opencode/pi-bridge.log`.
 
@@ -203,8 +212,8 @@ Full design and milestones: [`docs/pi-adaptation-plan.md`](docs/pi-adaptation-pl
 
 ## Status
 
-- ✅ M0 connection surface / M1 chat loop + persistence / M2 permissions + compact + fork + revert + fs + model catalog + delete sync / M3 forms + pty + media + command list + multi-project + VCS review + cost tracking
-- ⏸ inbox / subagents: no direct pi equivalent; the bridge 404s and the desktop hides the UI gracefully
+- ✅ M0 connection surface / M1 chat loop + persistence / M2 permissions + compact + fork + revert + fs + model catalog + delete sync / M3 forms + pty + media + command list + multi-project + VCS review + cost tracking + subagent sessions + inbox queue + interactive shells + attachments / M4 CI + four-platform releases + automations + dual-backend launcher
+- ⏸ mcp panel / session move / background: the bridge 404s and the desktop hides those UIs; automation event triggers and code actions have no pi equivalent and are refused at creation
 - 23 contract tests passing, `clippy` clean
 
 ## License
