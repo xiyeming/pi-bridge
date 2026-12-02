@@ -168,39 +168,43 @@ fn friendly_input(tool: &str, input: &serde_json::Value) -> serde_json::Value {
     let path_of = |v: &serde_json::Value| {
         ["filePath", "path", "file"].iter().find_map(|k| v.get(*k).and_then(|p| p.as_str())).map(str::to_owned)
     };
+    // The desktop renders metadata.input by iterating the parsed object — a BTreeMap, so keys
+    // come out in LEXICOGRAPHIC order, not insertion order (pending.rs). Number-prefixed keys
+    // force the display order; diff values start with a newline so - / + blocks begin on their
+    // own lines and long wrapped rows stay readable.
     let mut out = serde_json::Map::new();
     match tool {
         "edit" | "patch" => {
             if let Some(path) = path_of(input) {
-                out.insert("file".into(), path.into());
+                out.insert("1. 文件".into(), path.into());
             }
             if let Some(edits) = input.get("edits").and_then(|e| e.as_array()) {
-                out.insert("edits".into(), format!("{} 处修改", edits.len()).into());
+                out.insert("2. 修改".into(), format!("共 {} 处", edits.len()).into());
                 for (i, edit) in edits.iter().take(3).enumerate() {
                     let old = edit.get("oldText").and_then(|v| v.as_str()).unwrap_or("");
                     let new = edit.get("newText").and_then(|v| v.as_str()).unwrap_or("");
-                    out.insert(format!("修改 {}", i + 1), format!("- {}
-+ {}", clip(old, 300), clip(new, 300)).into());
+                    out.insert(format!("{}. 修改 {}", i + 3, i + 1), format!("\n- {}\n+ {}", clip(old, 300), clip(new, 300)).into());
                 }
                 if edits.len() > 3 {
-                    out.insert("…".into(), format!("还有 {} 处", edits.len() - 3).into());
+                    out.insert("9. …".into(), format!("还有 {} 处未显示", edits.len() - 3).into());
                 }
             } else {
-                // opencode 形（oldString/newString）原样可读
-                for k in ["oldString", "newString"] {
+                // opencode 形（oldString/newString）
+                for (n, k) in ["oldString", "newString"].iter().enumerate() {
                     if let Some(v) = input.get(k).and_then(|v| v.as_str()) {
-                        out.insert(k.into(), clip(v, 300).into());
+                        let sign = if *k == "oldString" { "-" } else { "+" };
+                        out.insert(format!("{}. {k}", n + 2), format!("\n{sign} {}", clip(v, 300)).into());
                     }
                 }
             }
         }
         "write" => {
             if let Some(path) = path_of(input) {
-                out.insert("file".into(), path.into());
+                out.insert("1. 文件".into(), path.into());
             }
             if let Some(content) = input.get("content").and_then(|v| v.as_str()) {
-                out.insert("content".into(), format!("{} 行", content.lines().count()).into());
-                out.insert("preview".into(), clip(content, 400).into());
+                out.insert("2. 内容".into(), format!("{} 行", content.lines().count()).into());
+                out.insert("3. 预览".into(), format!("\n{}", clip(content, 400)).into());
             }
         }
         _ => {}
@@ -242,10 +246,15 @@ mod friendly_input_tests {
             ],
         });
         let out = friendly_input("edit", &input);
-        assert_eq!(out["file"], "/src/main.rs");
-        assert_eq!(out["edits"], "2 处修改");
-        assert!(out["修改 1"].as_str().unwrap().contains("- let a = 1;"));
-        assert!(out["修改 1"].as_str().unwrap().contains("+ let a = 2;"));
+        assert_eq!(out["1. 文件"], "/src/main.rs");
+        assert_eq!(out["2. 修改"], "共 2 处");
+        assert!(out["3. 修改 1"].as_str().unwrap().contains("- let a = 1;"));
+        assert!(out["3. 修改 1"].as_str().unwrap().contains("+ let a = 2;"));
+        // 键名字典序 == 显示顺序
+        let keys: Vec<_> = out.as_object().unwrap().keys().cloned().collect();
+        let mut sorted = keys.clone();
+        sorted.sort();
+        assert_eq!(keys, sorted);
         // 不再有 JSON 转义团
         assert!(!out.to_string().contains("\\\"newText\\\""));
     }
@@ -254,8 +263,8 @@ mod friendly_input_tests {
     fn write_summarizes_content() {
         let input = json!({ "filePath": "/a.rs", "content": "l1\nl2\nl3" });
         let out = friendly_input("write", &input);
-        assert_eq!(out["file"], "/a.rs");
-        assert_eq!(out["content"], "3 行");
+        assert_eq!(out["1. 文件"], "/a.rs");
+        assert_eq!(out["2. 内容"], "3 行");
     }
 
     #[test]
@@ -269,9 +278,9 @@ mod friendly_input_tests {
         let long = "x".repeat(1000);
         let edits: Vec<_> = (0..5).map(|_| json!({ "oldText": long, "newText": "y" })).collect();
         let out = friendly_input("edit", &json!({ "path": "/f", "edits": edits }));
-        assert_eq!(out["edits"], "5 处修改");
-        assert!(out.get("修改 3").is_some() && out.get("修改 4").is_none());
-        assert!(out["…"].as_str().unwrap().contains('2'));
-        assert!(out["修改 1"].as_str().unwrap().chars().count() < 700);
+        assert_eq!(out["2. 修改"], "共 5 处");
+        assert!(out.get("5. 修改 3").is_some() && out.get("6. 修改 4").is_none());
+        assert!(out["9. …"].as_str().unwrap().contains('2'));
+        assert!(out["3. 修改 1"].as_str().unwrap().chars().count() < 700);
     }
 }
