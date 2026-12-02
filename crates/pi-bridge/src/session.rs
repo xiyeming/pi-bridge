@@ -174,6 +174,8 @@ pub struct Session {
     runtime: Mutex<Runtime>,
     pub mirror: Mutex<TranscriptMirror>,
     inner: Mutex<SessionInner>,
+    /// Prompts parked with `delivery:"queue"`, in admission order (`model/inbox.rs`).
+    pub inbox: Mutex<Vec<QueuedPrompt>>,
 }
 
 /// Bridge-side state of the live assistant message.
@@ -196,6 +198,19 @@ struct SessionInner {
     /// Running `subagent` tool calls: callId → its virtual children (vid, last known state).
     /// Drives virtual-session creation and terminal `session.execution.*` transitions.
     subagent_calls: HashMap<String, Vec<(String, crate::subagents::ChildState)>>,
+    /// A turn is running (`agent_start` → `agent_settled`): decides whether a prompt with
+    /// `delivery:"queue"` parks in the inbox or goes straight to pi.
+    running: bool,
+}
+
+/// One prompt parked in the session's inbox (`delivery:"queue"` while a turn runs). Its id
+/// becomes the user message's id on delivery (`model/inbox.rs`).
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct QueuedPrompt {
+    pub id: String,
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<(String, String)>,
 }
 
 /// JSON messages for `GET /api/session/{id}/message`, chronological.
@@ -216,6 +231,7 @@ impl Session {
             runtime: Mutex::new(Runtime { pi, pi_session_path }),
             mirror: Mutex::new(TranscriptMirror::default()),
             inner: Mutex::new(SessionInner::default()),
+            inbox: Mutex::new(Vec::new()),
         }
     }
 
@@ -325,6 +341,11 @@ impl Session {
             tokio::time::sleep(std::time::Duration::from_secs(1)).await;
         }
         Err("pi agent did not become ready within 45s".into())
+    }
+
+    /// Whether a turn is running (pi `agent_start` → `agent_settled`).
+    pub fn is_running(&self) -> bool {
+        self.inner.lock().map(|inner| inner.running).unwrap_or(false)
     }
 
     /// Appends the user bubble; `false` when the id is already there (a desktop retry of the
@@ -513,6 +534,7 @@ impl Registry {
         };
         let registry = Arc::new(registry);
         registry.restore_cold_sessions();
+        registry.restore_inboxes();
         registry
     }
 
@@ -820,6 +842,118 @@ impl Registry {
         self.persist();
     }
 
+    /// Parks a prompt in the session's inbox (`delivery:"queue"` while a turn runs) and
+    /// announces it (`session.inbox.enqueued`, `model/inbox.rs`'s `parse_inbox_item` shape).
+    pub fn queue_prompt(self: &Arc<Self>, sid: &str, item: QueuedPrompt) {
+        let Some(session) = self.session(sid) else { return };
+        if let Ok(mut inbox) = session.inbox.lock() {
+            inbox.push(item.clone());
+        }
+        self.persist_inboxes();
+        self.publish(sid, "session.inbox.enqueued", serde_json::json!({
+            "inboxID": item.id,
+            "item": {
+                "type": "user",
+                "payload": { "text": item.text },
+                "delivery": "queue",
+            },
+        }));
+    }
+
+    /// Removes a parked prompt (`DELETE …/inbox/{item}`); `true` when it existed.
+    pub fn cancel_queued(self: &Arc<Self>, sid: &str, item: &str) -> bool {
+        let removed = self.session(sid).and_then(|session| {
+            let mut inbox = session.inbox.lock().ok()?;
+            let at = inbox.iter().position(|q| q.id == item)?;
+            Some(inbox.remove(at))
+        });
+        if removed.is_some() {
+            self.persist_inboxes();
+            self.publish(sid, "session.inbox.cancelled", serde_json::json!({ "inboxID": item }));
+        }
+        removed.is_some()
+    }
+
+    /// Delivers the next parked prompt, if any: the inbox item leaves (`session.inbox.delivered`),
+    /// its user bubble lands, and the prompt goes to pi. Called when a turn settles on its own.
+    pub fn deliver_next_queued(self: &Arc<Self>, sid: &str) {
+        let Some(session) = self.session(sid) else { return };
+        let next = session.inbox.lock().ok().and_then(|mut inbox| {
+            if inbox.is_empty() { None } else { Some(inbox.remove(0)) }
+        });
+        let Some(item) = next else { return };
+        self.persist_inboxes();
+        self.publish(sid, "session.inbox.delivered", serde_json::json!({ "inboxID": item.id }));
+        if session.push_user_message(&item.id, &item.text) {
+            session.set_title_if_new(&item.text);
+            self.publish(sid, "session.user.message", serde_json::json!({
+                "messageID": item.id,
+                "text": item.text,
+                "time": { "created": now_ms() },
+            }));
+        }
+        let reg = self.clone();
+        let sid = sid.to_owned();
+        tokio::spawn(async move {
+            let Some(session) = reg.session(&sid) else { return };
+            if let Some((provider, model_id)) = &item.model
+                && let Ok(pi) = session.ensure_live().await
+            {
+                let _ = pi
+                    .request(serde_json::json!({ "type": "set_model", "provider": provider, "modelId": model_id }))
+                    .await;
+            }
+            let Ok(pi) = session.ensure_live().await else {
+                eprintln!("pi-bridge: queued prompt delivery failed for {sid}: no pi child");
+                return;
+            };
+            // A settled turn is idle, but a racing fresh prompt may have started one: steer then.
+            match pi.request_with_timeout(serde_json::json!({ "type": "prompt", "message": item.text }), std::time::Duration::from_secs(60)).await {
+                Ok(resp) if resp.success => {}
+                Ok(resp) if resp.error.as_deref().map(|e| e.contains("already processing")).unwrap_or(false) => {
+                    let _ = pi
+                        .request(serde_json::json!({ "type": "prompt", "message": item.text, "streamingBehavior": "steer" }))
+                        .await;
+                }
+                Ok(resp) => eprintln!("pi-bridge: queued prompt rejected for {sid}: {:?}", resp.error),
+                Err(e) => eprintln!("pi-bridge: queued prompt delivery error for {sid}: {e}"),
+            }
+        });
+    }
+
+    /// `<session_dir>/inbox.json`: parked prompts by session, so a bridge restart keeps them.
+    fn inbox_file(&self) -> PathBuf {
+        self.session_dir.join("inbox.json")
+    }
+
+    pub fn persist_inboxes(&self) {
+        let Ok(sessions) = self.sessions.lock() else { return };
+        let map: serde_json::Map<String, serde_json::Value> = sessions
+            .iter()
+            .filter_map(|(sid, s)| {
+                let inbox = s.inbox.lock().ok()?;
+                (!inbox.is_empty()).then(|| (sid.clone(), serde_json::json!(*inbox)))
+            })
+            .collect();
+        if let Ok(body) = serde_json::to_string_pretty(&map) {
+            let _ = std::fs::write(self.inbox_file(), body);
+        }
+    }
+
+    fn restore_inboxes(&self) {
+        let Ok(text) = std::fs::read_to_string(self.inbox_file()) else { return };
+        let Ok(map) = serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&text) else { return };
+        let Ok(sessions) = self.sessions.lock() else { return };
+        for (sid, rows) in map {
+            let Some(session) = sessions.get(&sid) else { continue };
+            if let Ok(items) = serde_json::from_value::<Vec<QueuedPrompt>>(rows)
+                && let Ok(mut inbox) = session.inbox.lock()
+            {
+                *inbox = items;
+            }
+        }
+    }
+
     /// Wires one child's stdout into the registry's event loop.
     fn wire_events(self: &Arc<Self>, sid: &str, pi: &PiRpc) {
         let (tx, mut rx) = mpsc::unbounded_channel::<PiEvent>();
@@ -893,6 +1027,13 @@ impl Registry {
             "tool_execution_update" => self.on_tool_update(sid, &record),
             "tool_execution_end" => self.on_tool_end(sid, &record),
             "turn_end" => self.on_turn_end(sid, &record),
+            "agent_start" => {
+                if let Some(session) = self.session(sid)
+                    && let Ok(mut inner) = session.inner.lock()
+                {
+                    inner.running = true;
+                }
+            }
             "agent_settled" => self.on_agent_settled(sid, &record),
             "compaction_start" | "compaction_delta" | "compaction_end" => {
                 self.on_pi_compaction(sid, ty.as_str(), &record)
@@ -1234,7 +1375,20 @@ impl Registry {
 
     fn on_agent_settled(self: &Arc<Self>, sid: &str, record: &serde_json::Value) {
         let aborted = record.get("aborted").and_then(|v| v.as_bool()).unwrap_or(false);
-        let failed = self.session(sid).and_then(|s| s.inner.lock().ok().map(|inner| inner.step_error.is_some())).unwrap_or(false);
+        let failed = self
+            .session(sid)
+            .and_then(|s| {
+                s.inner.lock().ok().map(|mut inner| {
+                    inner.running = false;
+                    inner.step_error.is_some()
+                })
+            })
+            .unwrap_or(false);
+        // A turn that ended on its own drains the parked queue one prompt at a time; an
+        // aborted one leaves it parked (Desktop's stop: "queued prompts stay parked").
+        if !aborted {
+            self.deliver_next_queued(sid);
+        }
         let (ty, reason) = if aborted {
             ("session.execution.interrupted", serde_json::Value::String("aborted".into()))
         } else if failed {
@@ -1423,6 +1577,7 @@ impl Registry {
                 let _ = std::fs::remove_file(self.virtual_transcript_file(sid));
                 session.shutdown();
                 self.persist();
+                self.persist_inboxes();
                 Ok(())
             }
             // Idempotent: a second DELETE for an already-gone session succeeds, so the
@@ -2077,6 +2232,42 @@ mod subagent_lifecycle_tests {
         reg.remove_session("ses_p").unwrap();
         assert!(reg.session(&vid).is_none());
         assert!(!reg.virtual_transcript_file(&vid).exists());
+    }
+
+    #[test]
+    fn inbox_queues_and_drains_on_settle() {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let _guard = rt.enter();
+        let reg = test_registry();
+        add_parent(&reg, "ses_q");
+        let session = reg.session("ses_q").unwrap();
+
+        // Busy: a queued prompt parks (no bubble yet).
+        session.inner.lock().unwrap().running = true;
+        reg.queue_prompt("ses_q", QueuedPrompt { id: "msg_q1".into(), text: "second".into(), model: None });
+        reg.queue_prompt("ses_q", QueuedPrompt { id: "msg_q2".into(), text: "third".into(), model: None });
+        assert_eq!(session.inbox.lock().unwrap().len(), 2);
+        assert!(!session.mirror.lock().unwrap().messages.iter().any(|m| m["id"] == "msg_q1"));
+
+        // Cancel one.
+        assert!(reg.cancel_queued("ses_q", "msg_q2"));
+        assert!(!reg.cancel_queued("ses_q", "msg_q2"));
+        assert_eq!(session.inbox.lock().unwrap().len(), 1);
+
+        // An aborted settle leaves the queue parked.
+        reg.on_agent_settled("ses_q", &serde_json::json!({ "aborted": true }));
+        assert_eq!(session.inbox.lock().unwrap().len(), 1);
+        assert!(!session.is_running());
+
+        // A natural settle delivers: item leaves, the bubble lands with the inbox id.
+        session.inner.lock().unwrap().running = true;
+        reg.on_agent_settled("ses_q", &serde_json::json!({ "aborted": false }));
+        assert!(session.inbox.lock().unwrap().is_empty());
+        assert!(session.mirror.lock().unwrap().messages.iter().any(|m| m["id"] == "msg_q1" && m["type"] == "user"));
+
+        // The queue file persisted the drain.
+        let text = std::fs::read_to_string(reg.inbox_file()).unwrap_or_default();
+        assert!(!text.contains("msg_q1"));
     }
 
     #[test]

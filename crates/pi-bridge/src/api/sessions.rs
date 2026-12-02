@@ -169,6 +169,21 @@ pub async fn submit_prompt(
         .filter(|s| !s.is_empty())
         .map(str::to_owned)
         .unwrap_or_else(|| crate::session::new_id_pub("msg_"));
+
+    // `delivery:"queue"` while a turn runs parks the prompt in the session's inbox
+    // (`model/inbox.rs`): no bubble yet — it shows in the queue UI and becomes the user
+    // message when delivered (`Registry::deliver_next_queued`). Steer/unspecified prompts
+    // keep the immediate path below.
+    if body.get("delivery").and_then(|d| d.as_str()) == Some("queue") && session.is_running() {
+        let model = body.get("model").and_then(|m| {
+            let provider = m.get("providerID").and_then(|v| v.as_str()).filter(|s| !s.is_empty())?;
+            let id = m.get("modelID").and_then(|v| v.as_str()).filter(|s| !s.is_empty())?;
+            Some((provider.to_owned(), id.to_owned()))
+        });
+        state.registry.queue_prompt(&id, crate::session::QueuedPrompt { id: message_id.clone(), text: text.to_owned(), model });
+        return (StatusCode::OK, Json(json!({ "data": { "id": message_id } }))).into_response();
+    }
+
     if session.push_user_message(&message_id, text) {
         session.set_title_if_new(text);
         state.registry.persist();
@@ -546,6 +561,90 @@ pub async fn interrupt_session(State(state): State<Arc<AppState>>, Path(id): Pat
     match pi.request(serde_json::json!({ "type": "abort" })).await {
         Ok(_) => (StatusCode::OK, Json(json!({}))).into_response(),
         Err(e) => api_error(StatusCode::BAD_GATEWAY, &e),
+    }
+}
+
+/// `GET /api/session/{id}/inbox` — parked prompts (`Inbox::replace` reads `{id, type, payload,
+/// delivery}` rows; only user items, `parse_inbox_item`).
+pub async fn get_inbox(State(state): State<Arc<AppState>>, Path(id): Path<String>) -> Response {
+    let Some(session) = state.registry.session(&id) else {
+        return api_error(StatusCode::NOT_FOUND, "no such session");
+    };
+    let rows: Vec<Value> = session
+        .inbox
+        .lock()
+        .map(|inbox| {
+            inbox
+                .iter()
+                .map(|q| json!({ "id": q.id, "type": "user", "payload": { "text": q.text }, "delivery": "queue" }))
+                .collect()
+        })
+        .unwrap_or_default();
+    (StatusCode::OK, Json(json!({ "data": rows }))).into_response()
+}
+
+/// `DELETE /api/session/{id}/inbox/{item}` — drop a parked prompt. Idempotent: cancelling an
+/// already-gone item still succeeds, so a retry never reports a failure for done work.
+pub async fn cancel_inbox_item(State(state): State<Arc<AppState>>, Path((id, item)): Path<(String, String)>) -> Response {
+    if state.registry.session(&id).is_none() {
+        return api_error(StatusCode::NOT_FOUND, "no such session");
+    }
+    state.registry.cancel_queued(&id, &item);
+    (StatusCode::OK, Json(json!({}))).into_response()
+}
+
+/// `PATCH /api/session/{id}/inbox/{item} {delivery}` — the queue↔steer toggle. Switching to
+/// `steer` delivers the prompt into the running turn now (pi's steering queue); the item
+/// leaves the inbox (`delivery.changed` then `delivered`, and the user bubble lands).
+pub async fn patch_inbox_item(
+    State(state): State<Arc<AppState>>,
+    Path((id, item)): Path<(String, String)>,
+    body: Json<Value>,
+) -> Response {
+    let Some(session) = state.registry.session(&id) else {
+        return api_error(StatusCode::NOT_FOUND, "no such session");
+    };
+    match body.get("delivery").and_then(|d| d.as_str()) {
+        Some("queue") => (StatusCode::OK, Json(json!({}))).into_response(), // already queued
+        Some("steer") => {
+            let queued = session.inbox.lock().ok().and_then(|mut inbox| {
+                let at = inbox.iter().position(|q| q.id == item)?;
+                Some(inbox.remove(at))
+            });
+            let Some(queued) = queued else {
+                return api_error(StatusCode::NOT_FOUND, "no such inbox item");
+            };
+            state.registry.persist_inboxes();
+            state.registry.hub.publish("session.inbox.delivery.changed", json!({ "sessionID": id, "inboxID": item, "delivery": "steer" }));
+            state.registry.hub.publish("session.inbox.delivered", json!({ "sessionID": id, "inboxID": item }));
+            if session.push_user_message(&queued.id, &queued.text) {
+                state.registry.hub.publish("session.user.message", json!({
+                    "sessionID": id, "messageID": queued.id, "text": queued.text, "time": { "created": session.created_ms() },
+                }));
+            }
+            // Steer into the running turn (or start one when it just ended).
+            match session.ensure_live().await {
+                Ok(pi) => {
+                    let resp = pi
+                        .request(serde_json::json!({ "type": "prompt", "message": queued.text, "streamingBehavior": "steer" }))
+                        .await;
+                    match resp {
+                        Ok(r) if r.success => (StatusCode::OK, Json(json!({}))).into_response(),
+                        Ok(r) if r.error.as_deref().map(|e| e.contains("already processing")).unwrap_or(false) => {
+                            // Not running after all: send as a fresh prompt.
+                            match pi.request_with_timeout(serde_json::json!({ "type": "prompt", "message": queued.text }), std::time::Duration::from_secs(60)).await {
+                                Ok(r2) if r2.success => (StatusCode::OK, Json(json!({}))).into_response(),
+                                other => api_error(StatusCode::BAD_GATEWAY, format!("pi rejected the prompt: {other:?}")),
+                            }
+                        }
+                        Ok(r) => api_error(StatusCode::BAD_GATEWAY, format!("pi rejected the steer: {:?}", r.error)),
+                        Err(e) => api_error(StatusCode::BAD_GATEWAY, e),
+                    }
+                }
+                Err(e) => api_error(StatusCode::BAD_GATEWAY, e),
+            }
+        }
+        _ => api_error(StatusCode::UNPROCESSABLE_ENTITY, "delivery must be `queue` or `steer`"),
     }
 }
 

@@ -49,6 +49,8 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/session/{id}", get(sessions::get_session).patch(sessions::update_session).delete(sessions::delete_session))
         .route("/api/session/{id}/message", get(sessions::session_messages))
         .route("/api/session/{id}/view", post(sessions::mark_viewed))
+        .route("/api/session/{id}/inbox", get(sessions::get_inbox))
+        .route("/api/session/{id}/inbox/{item}", axum::routing::delete(sessions::cancel_inbox_item).patch(sessions::patch_inbox_item))
         .route("/api/session/{id}/permission", get(permissions::pending))
         .route("/api/session/{id}/form", get(sessions::list_forms))
         .route("/api/session/{id}/form/{form}/reply", post(sessions::reply_form))

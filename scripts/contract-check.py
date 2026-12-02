@@ -200,6 +200,20 @@ def main():
     status, _, body = request(f"{base}/api/session?archived=true", password=pw)
     check("?archived=true -> empty array (no archive)",
           status == 200 and json.loads(body) == [])
+
+    # --- 6c. inbox（model/inbox.rs：{data:[{id,type,payload,delivery}]}） ----------------
+    if isinstance(sessions, list) and sessions:
+        sid = sessions[0]["id"]
+        status, _, body = request(f"{base}/api/session/{sid}/inbox", password=pw)
+        inbox = json.loads(body).get("data") if status == 200 else None
+        check("GET /inbox -> 200 {data:[…]}", isinstance(inbox, list))
+        check("inbox rows well-shaped (or empty)",
+              isinstance(inbox, list) and all(
+                  i.get("type") == "user" and i.get("delivery") in ("queue", "steer") and "payload" in i
+                  for i in inbox))
+    # 未实现的 shell 停止 → 4xx/501，桌面写失败可读（非 5xx 崩溃）
+    status, _, _ = request(f"{base}/api/shell/sh_nonexistent", password=pw)
+    check("GET /api/shell/<unknown> -> 404", status == 404, f"got {status}")
     status, _, _ = request(f"{base}/api/session/active", password=pw)
     check("/api/session/active -> 404 (none active)", status == 404, f"got {status}")
 
