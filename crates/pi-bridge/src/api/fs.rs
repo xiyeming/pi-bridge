@@ -137,36 +137,72 @@ pub async fn find(State(state): State<Arc<AppState>>, Query(q): Query<FsQuery>) 
     };
     let needle = q.query.clone().unwrap_or_default().to_lowercase();
     let want_kind = q.kind.as_deref();
-    let limit = q.limit.unwrap_or(10).clamp(1, 100) as usize;
+    // The desktop's link resolver asks for 200 (`code_paths.rs` fetch_live_find(_, _, _, 200));
+    // clamping below that silently halved its candidate pool.
+    let limit = q.limit.unwrap_or(10).clamp(1, 500) as usize;
     let mut data = Vec::new();
-    walk(&dir, &root_dir, &needle, want_kind, limit, &mut data, 0);
+    let mut budget = WalkBudget { visited: 0, deadline: std::time::Instant::now() + WALK_TIME_BUDGET };
+    walk(&dir, &root_dir, &needle, want_kind, limit, &mut data, 0, &mut budget);
     Json(json!({ "location": { "directory": dir.display().to_string() }, "data": data })).into_response()
 }
 
 const SKIP_DIRS: [&str; 7] = [".git", "node_modules", "target", "dist", "build", ".venv", "__pycache__"];
+/// Deep monorepo paths are real (`apps/desktop/src/session/timeline/agent_rows/…` is 7 below
+/// the project root); the old hard 6 hid them from the desktop's link resolver, which then
+/// fell back to "open the tree". Budget the walk instead of amputating it.
+const MAX_DEPTH: usize = 16;
+const MAX_VISITED: usize = 50_000;
+const WALK_TIME_BUDGET: std::time::Duration = std::time::Duration::from_millis(250);
 
-fn walk(dir: &FsPath, root_dir: &FsPath, needle: &str, kind: Option<&str>, limit: usize, out: &mut Vec<serde_json::Value>, depth: usize) {
-    if out.len() >= limit || depth > 6 {
+struct WalkBudget {
+    visited: usize,
+    deadline: std::time::Instant,
+}
+
+impl WalkBudget {
+    fn exhausted(&self) -> bool {
+        self.visited >= MAX_VISITED || std::time::Instant::now() >= self.deadline
+    }
+}
+
+#[allow(clippy::too_many_arguments)] // the walk's context rides along recursion; a struct would just rename the params
+fn walk(dir: &FsPath, root_dir: &FsPath, needle: &str, kind: Option<&str>, limit: usize, out: &mut Vec<serde_json::Value>, depth: usize, budget: &mut WalkBudget) {
+    if out.len() >= limit || depth > MAX_DEPTH || budget.exhausted() {
         return;
     }
     let Ok(read) = std::fs::read_dir(dir) else { return };
     let mut rows: Vec<_> = read.flatten().collect();
     rows.sort_by_key(|e| e.file_name());
+    // A query with a separator names a path tail (`agent_rows/mod.rs`): match it against the
+    // workspace-relative path, not the file name (no file name contains `/`).
+    let path_query = needle.contains('/');
     for entry in rows {
-        if out.len() >= limit {
+        if out.len() >= limit || budget.exhausted() {
             return;
         }
+        budget.visited += 1;
         let name = entry.file_name().to_string_lossy().to_string();
         let is_dir = entry.file_type().map(|t| t.is_dir()).unwrap_or(false);
         if is_dir {
             if SKIP_DIRS.contains(&name.as_str()) {
                 continue;
             }
-            walk(&entry.path(), root_dir, needle, kind, limit, out, depth + 1);
+            walk(&entry.path(), root_dir, needle, kind, limit, out, depth + 1, budget);
             continue;
         }
-        if !needle.is_empty() && !name.to_lowercase().contains(needle) {
-            continue;
+        if !needle.is_empty() {
+            if path_query {
+                let relative = entry
+                    .path()
+                    .strip_prefix(root_dir)
+                    .map(|p| p.display().to_string().replace('\\', "/").to_lowercase())
+                    .unwrap_or_default();
+                if !relative.contains(needle) {
+                    continue;
+                }
+            } else if !name.to_lowercase().contains(needle) {
+                continue;
+            }
         }
         if let Some(want) = kind
             && want != "file"
@@ -250,4 +286,57 @@ fn percent_decode(text: &str) -> String {
 
 fn api_error(status: StatusCode, message: &str) -> Response {
     (status, Json(json!({ "error": message }))).into_response()
+}
+
+#[cfg(test)]
+mod find_walk_tests {
+    //! The desktop's file-link resolver lives or dies by find's reach (`code_paths.rs`):
+    //! deep files must be found (the old depth-6 cap sent their clicks to the bare tree),
+    //! and a query with `/` names a path tail.
+    use super::*;
+
+    fn seed_tree() -> PathBuf {
+        let root = std::env::temp_dir().join(format!("pi-bridge-find-{}", uuid::Uuid::new_v4().simple()));
+        // A file 8 directories below the root — past the old depth-6 cap.
+        let deep = root.join("a/b/c/d/e/f/g/h");
+        std::fs::create_dir_all(&deep).unwrap();
+        std::fs::write(deep.join("deep_target.rs"), "x").unwrap();
+        std::fs::create_dir_all(root.join("src/agent_rows")).unwrap();
+        std::fs::write(root.join("src/agent_rows/mod.rs"), "x").unwrap();
+        std::fs::write(root.join("src/lib.rs"), "x").unwrap();
+        // Skipped noise stays skipped.
+        std::fs::create_dir_all(root.join("target/debug")).unwrap();
+        std::fs::write(root.join("target/debug/deep_target.rs"), "x").unwrap();
+        root
+    }
+
+    fn find(root: &FsPath, needle: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut budget = WalkBudget { visited: 0, deadline: std::time::Instant::now() + WALK_TIME_BUDGET };
+        walk(root, root, needle, Some("file"), 200, &mut out, 0, &mut budget);
+        out.iter().filter_map(|v| v["path"].as_str().map(str::to_owned)).collect()
+    }
+
+    #[test]
+    fn finds_files_past_the_old_depth_cap() {
+        let root = seed_tree();
+        let hits = find(&root, "deep_target.rs");
+        assert_eq!(hits, vec!["a/b/c/d/e/f/g/h/deep_target.rs".to_string()]);
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[test]
+    fn path_query_matches_the_relative_tail() {
+        let root = seed_tree();
+        assert_eq!(find(&root, "agent_rows/mod.rs"), vec!["src/agent_rows/mod.rs".to_string()]);
+        assert!(find(&root, "nowhere/mod.rs").is_empty());
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[test]
+    fn skip_dirs_stay_skipped() {
+        let root = seed_tree();
+        assert!(find(&root, "deep_target.rs").iter().all(|p| !p.starts_with("target/")));
+        std::fs::remove_dir_all(root).ok();
+    }
 }
