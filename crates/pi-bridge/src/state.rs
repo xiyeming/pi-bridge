@@ -17,7 +17,6 @@ pub struct AppState {
     pub version: &'static str,
     /// Scratch space for uploads/media (`/api/info`'s `paths.tmp`).
     pub tmp_dir: PathBuf,
-    pub hostname: Option<String>,
     /// All projects the bridge knows (the `--project` one plus any added via the desktop).
     pub projects: crate::project::ProjectRegistry,
     /// The startup project (`--project`, else the working directory): the fallback when a
@@ -96,7 +95,6 @@ impl AppState {
             port,
             version: env!("CARGO_PKG_VERSION"),
             tmp_dir,
-            hostname: hostname(),
             projects: {
                 let registry = crate::project::ProjectRegistry::default();
                 registry.resolve(&project.directory);
@@ -256,33 +254,6 @@ Diagnostics go to stderr."
     );
 }
 
-fn hostname() -> Option<String> {
-    // Linux: /etc/hostname; macOS: `hostname` (no /etc/hostname); Windows: COMPUTERNAME.
-    #[cfg(target_os = "linux")]
-    {
-        std::fs::read_to_string("/etc/hostname")
-            .ok()
-            .map(|s| s.trim().to_owned())
-            .filter(|s| !s.is_empty())
-    }
-    #[cfg(target_os = "macos")]
-    {
-        std::process::Command::new("hostname")
-            .output()
-            .ok()
-            .filter(|o| o.status.success())
-            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
-            .filter(|s| !s.is_empty())
-    }
-    #[cfg(windows)]
-    {
-        std::env::var("COMPUTERNAME").ok().filter(|s| !s.is_empty())
-    }
-    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
-    {
-        None
-    }
-}
 
 /// A fresh 64-char password from two UUIDv4s (keeps the dependency list small).
 pub fn generate_password() -> String {

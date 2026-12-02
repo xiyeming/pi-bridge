@@ -122,7 +122,11 @@ async fn info(State(state): State<Arc<AppState>>) -> Response {
     Json(json!({
         "version": state.info_version(),
         "pid": std::process::id(),
-        "hostname": state.hostname,
+        // The desktop labels the adopted (builtin) server by this field
+        // (`servers/registry.rs label`), so report the backend's identity, not the machine's:
+        // "pi-bridge" reads as the pi backend beside a manually-added "opencode" server,
+        // where the bare machine hostname ("cachyos-x8664") read as a mystery box.
+        "hostname": "pi-bridge",
         "urls": [state.base_url()],
         "paths": { "tmp": state.tmp_dir.display().to_string() },
         "capabilities": { "persistentPty": true },
