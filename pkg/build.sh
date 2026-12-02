@@ -25,7 +25,9 @@ else
     exit 1
 fi
 
-echo "==> 3/4 图标与许可"
+echo "==> 3/4 图标、扩展与许可"
+mkdir -p "$PKG/bin/extensions"
+cp "$PKG"/../extension/*.js "$PKG/bin/extensions/"
 for size in 16 22 24 32 48 64 128 256; do
     src="$OPEN_PI/opencode-rune/apps/desktop/assets/icon/linux/$size.png"
     [ -f "$src" ] && cp "$src" "$PKG/bin/icon-$size.png"

@@ -5,6 +5,7 @@
 mod events;
 mod fs;
 mod permissions;
+mod automations;
 mod pty;
 mod sessions;
 mod shells;
@@ -28,6 +29,7 @@ pub fn router(state: Arc<AppState>) -> Router {
     let log = std::env::var("PI_BRIDGE_LOG").ok().as_deref() == Some("1");
     let internal = Router::new()
         .route("/internal/permission", post(permissions::internal_ask))
+        .route("/internal/automation", post(automations::internal))
         .with_state(state.clone());
     // The terminal WebSocket authenticates by its single-use ticket (query param), not the
     // Basic header — the desktop's tungstenite client sends no Authorization on the upgrade.
@@ -77,6 +79,10 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/fs/list", get(fs::list))
         .route("/api/fs/find", get(fs::find))
         .route("/api/fs/read/{*path}", get(fs::read))
+        .route("/api/experimental/automation", get(automations::list).post(automations::create))
+        .route("/api/experimental/automation/{id}", get(automations::get_one).delete(automations::remove))
+        .route("/api/experimental/automation/{id}/pause", post(automations::pause))
+        .route("/api/experimental/automation/{id}/resume", post(automations::resume))
         .route("/api/config", get(config))
         .route("/api/model", get(models))
         .route("/api/provider", get(providers))
@@ -165,10 +171,19 @@ async fn providers(State(state): State<Arc<AppState>>) -> Json<serde_json::Value
 /// `/api/command` — pi's commands (extension commands, prompt templates, skills) for the
 /// composer's `/` list (`features/composer-input/src/slash.rs commands`: `[{name, description}]`).
 async fn commands(State(state): State<Arc<AppState>>) -> Json<serde_json::Value> {
-    match state.registry.catalog.get() {
-        Some(catalog) => Json(serde_json::Value::Array(catalog.commands().await)),
-        None => Json(json!([])),
+    let mut commands = match state.registry.catalog.get() {
+        Some(catalog) => catalog.commands().await,
+        None => Vec::new(),
+    };
+    // `/automation` is bridge-side (the desktop's Automations surface checks for it with
+    // `has_slash_command` before offering creation); run_command expands it to the template.
+    if !commands.iter().any(|c| c.get("name").and_then(|n| n.as_str()) == Some("automation")) {
+        commands.push(json!({
+            "name": "automation",
+            "description": "Schedule prompts or shell commands (list, pause, resume, delete too)",
+        }));
     }
+    Json(serde_json::Value::Array(commands))
 }
 
 /// `/api/agent` — build/plan; `load_agents` filters `mode != "subagent"`.

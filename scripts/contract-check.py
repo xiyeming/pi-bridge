@@ -216,12 +216,44 @@ def main():
     # 未实现的 shell 停止 → 4xx/501，桌面写失败可读（非 5xx 崩溃）
     status, _, _ = request(f"{base}/api/shell/sh_nonexistent", password=pw)
     check("GET /api/shell/<unknown> -> 404", status == 404, f"got {status}")
+
+    # --- 6d. automation（model/automation.rs：{data:[…]}，桌面轮询此列表） ----------------
+    status, _, body = request(f"{base}/api/experimental/automation", password=pw)
+    check("GET /automation -> 200 {data:[…]}",
+          status == 200 and isinstance(json.loads(body).get("data"), list))
+    # 不支持的类型在建时拒（422），不是存个坏数据
+    import urllib.request as _ur
+    def _post(path, payload):
+        headers = {"content-type": "application/json", **auth_header(pw)}
+        req = _ur.Request(base + path, data=json.dumps(payload).encode(), method="POST", headers=headers)
+        try:
+            with _ur.urlopen(req, timeout=10) as r:
+                return r.status, json.loads(r.read() or b"{}")
+        except urllib.error.HTTPError as e:
+            return e.code, {}
+    st, _ = _post("/api/experimental/automation", {"name": "x", "trigger": {"type": "event", "server": "s", "event": "e"}, "action": {"type": "shell", "command": "true"}})
+    check("event trigger -> 422", st == 422, f"got {st}")
+    st, _ = _post("/api/experimental/automation", {"name": "x", "trigger": {"type": "every", "every": "1h"}, "action": {"type": "code", "code": "1"}})
+    check("code action -> 422", st == 422, f"got {st}")
+    st, created = _post("/api/experimental/automation", {"name": "contract", "trigger": {"type": "every", "every": "1h"}, "action": {"type": "shell", "command": "true"}})
+    auto = created.get("data", {})
+    check("create -> 200 with nextDueAt", st == 200 and auto.get("nextDueAt"), f"got {st}")
+    if auto.get("id"):
+        aid = auto["id"]
+        st, paused = _post(f"/api/experimental/automation/{aid}/pause", {})
+        check("pause -> status paused", st == 200 and paused.get("data", {}).get("status") == "paused", f"got {st}")
+        req = _ur.Request(f"{base}/api/experimental/automation/{aid}", method="DELETE", headers=auth_header(pw))
+        with _ur.urlopen(req, timeout=10) as r:
+            check("delete -> 204", r.status == 204, f"got {r.status}")
+    # /api/command 必须列出 automation（桌面的创建引导探测）
+    status, _, body = request(f"{base}/api/command", password=pw)
+    cmds = json.loads(body) if status == 200 else []
+    cmds = cmds if isinstance(cmds, list) else cmds.get("data", [])
+    check("/api/command lists automation", any(c.get("name") == "automation" for c in cmds))
     status, _, _ = request(f"{base}/api/session/active", password=pw)
     check("/api/session/active -> 404 (none active)", status == 404, f"got {status}")
 
-    # --- 8. graceful degradation ---------------------------------------------------
-    status, _, _ = request(f"{base}/api/experimental/automation", password=pw)
-    check("/api/experimental/automation -> 404 (unsupported)", status == 404, f"got {status}")
+    # --- 8. graceful degradation (automation is supported since M4; job/plugin stay 404) ---
     status, _, _ = request(f"{base}/api/experimental/job", password=pw)
     check("/api/experimental/job -> 404 (unsupported)", status == 404, f"got {status}")
     status, _, _ = request(f"{base}/api/plugin", password=pw)

@@ -55,6 +55,7 @@
 | **子代理会话** | pi-subagents 的子代理（single / workflow）合成为桌面子会话：运行胶囊、父时间线 task 行跳转、可打开的子 transcript（终态持久化，重启可回看） |
 | **排队消息（inbox）** | busy 时 `delivery:"queue"` 的 prompt 进入可见队列：桌面队列 UI、取消 / 转 steer、turn 自然结束后逐条投递，重启不丢 |
 | **交互 shell（!命令）** | `!cmd` 跑 pi 原生 bash（输出进上下文），运行胶囊 + 输出分页读取 + transcript shell 消息 + 完成通知 |
+| **定时任务（automation）** | `/automation` 会话内创建（注入扩展提供 automation 工具），at/every/cron 调度，prompt（busy 自动入队）/子代理/shell 动作，桌面列表暂停/恢复/删除 |
 
 ## 快速开始
 
@@ -204,8 +205,8 @@ scripts/dev-restart.sh               # 干净重启桥 + 桌面
 
 ## 状态
 
-- ✅ M0 连接面 / M1 聊天闭环 + 持久化 / M2 权限 + compact + fork + revert + fs + 模型目录 + 删除同步 / M3 form + pty + media + 命令列表 + 多项目 + VCS 审查 + 成本跟踪 + 子代理虚拟会话 + inbox 排队 + 交互 shell
-- ⏸ mcp 面板 / move / background：桥 404 优雅降级（桌面对应 UI 自动隐藏）；inbox 的 steer 项即时投递（不在队列中驻留）
+- ✅ M0 连接面 / M1 聊天闭环 + 持久化 / M2 权限 + compact + fork + revert + fs + 模型目录 + 删除同步 / M3 form + pty + media + 命令列表 + 多项目 + VCS 审查 + 成本跟踪 + 子代理虚拟会话 + inbox 排队 + 交互 shell / M4 CI + 四平台 release + automation
+- ⏸ mcp 面板 / move / background：桥 404 优雅降级（桌面对应 UI 自动隐藏）；automation 的 event 触发与 code 动作无 pi 对应，创建时拒绝
 - 契约自测 23 项全绿，`clippy` 零警告
 
 ## License

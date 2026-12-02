@@ -34,6 +34,8 @@ pub struct AppState {
     pub pty: crate::pty::PtyManager,
     /// Interactive shells (`!command`): the running-work capsule's list and output reads.
     pub shells: crate::shells::ShellHub,
+    /// Scheduled prompts/shell commands (docs/automation-mapping.md).
+    pub automations: crate::automation::AutomationHub,
     /// Live `/api/event` subscriber count. The idle-shutdown watcher exits the bridge once
     /// every client has been gone for `--idle-shutdown` seconds (the desktop closing drops its
     /// SSE stream; a bridge with no clients has nothing to serve).
@@ -61,23 +63,34 @@ impl AppState {
         let cwd = PathBuf::from(project.directory.clone());
         let sse_epoch = tokio::sync::watch::channel(0u64);
         let callback_password = password.clone();
+        let cfg_session_dir = session_dir.clone();
         let callback_url = format!("http://127.0.0.1:{port}");
         let safe_tools = cfg.safe_tools.clone().unwrap_or_else(|| "read,grep,glob,ls,find,todo".into());
         let approval_extension = cfg.approval_extension.clone();
-        fn resolve_approval(no: bool, path: Option<PathBuf>) -> Option<PathBuf> {
-            if no {
-                return None;
+        // Extension lookup, first hit wins: an explicit flag, `$PI_BRIDGE_EXTENSION_DIR`, the
+        // installed layout (`<prefix>/share/pi-bridge/extensions/`, next to `<prefix>/bin/
+        // pi-bridge` — the packaged bridge runs with an arbitrary cwd, so the old cwd-relative
+        // default silently disabled approvals in production), then `extension/` under the cwd
+        // (dev checkouts). pi children resolve `-e` against THEIR cwd, so paths go out absolute.
+        fn resolve_extension(explicit: Option<PathBuf>, file_name: &str) -> Option<PathBuf> {
+            if let Some(p) = explicit {
+                return std::path::absolute(p).ok();
             }
-            // pi children resolve `-e` against THEIR cwd (the project dir), so hand them an
-            // absolute path.
-            match path {
-                Some(p) => std::path::absolute(p).ok(),
-                None => {
-                    let default = PathBuf::from("extension/pi-bridge-approval.js");
-                    default.exists().then(|| std::path::absolute(&default).ok()).flatten()
-                }
+            let mut candidates: Vec<PathBuf> = Vec::new();
+            if let Ok(dir) = std::env::var("PI_BRIDGE_EXTENSION_DIR") {
+                candidates.push(PathBuf::from(dir).join(file_name));
             }
+            if let Ok(exe) = std::env::current_exe()
+                && let Some(bin) = exe.parent()
+                && let Some(prefix) = bin.parent()
+            {
+                candidates.push(prefix.join("share/pi-bridge/extensions").join(file_name));
+            }
+            candidates.push(PathBuf::from("extension").join(file_name));
+            candidates.into_iter().find(|p| p.exists()).and_then(|p| std::path::absolute(p).ok())
         }
+        let resolve_approval = |no: bool, path: Option<PathBuf>| if no { None } else { resolve_extension(path, "pi-bridge-approval.js") };
+        let automation_extension = resolve_extension(None, "pi-bridge-automation.js");
         AppState {
             password,
             port,
@@ -96,6 +109,7 @@ impl AppState {
                 cwd,
                 session_dir,
                 resolve_approval(cfg.no_approval, approval_extension),
+                automation_extension,
                 callback_url,
                 callback_password,
                 safe_tools,
@@ -104,6 +118,7 @@ impl AppState {
             permissions: crate::permissions::PermissionHub::default(),
             pty: crate::pty::PtyManager::default(),
             shells: crate::shells::ShellHub::default(),
+            automations: crate::automation::AutomationHub::load(&cfg_session_dir),
             active_streams: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             ever_connected: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             info_degraded_once: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),

@@ -1,8 +1,14 @@
 # Automation 映射调研（M4）
 
-> 结论：**可行，工作量约 600-800 行 / 2-3 天**。官方 creation 走「agent 工具 + /automation 命令」，
-> 管理走 REST（桌面只读列表 + pause/resume/delete，纯轮询无 SSE 事件）。桥需要自建调度器
-> （pi 无原生调度能力），创建通道复用 approval 扩展同款回调模式。
+> **状态：已实现（2026-12-02）**。`automation.rs`（调度器 + 存储 + nextDueAt）+
+> `api/automations.rs`（六端点 + /internal/automation）+ `extension/pi-bridge-automation.js`
+> （automation 工具）+ `/automation` 命令模板注入。E2E 验证：调度触发/暂停/删除、
+> 模型经命令模板调工具创建的全链路。附带修复：打包环境扩展解析（`<prefix>/share/pi-bridge/
+> extensions/`，此前生产环境审批扩展静默缺失）。
+>
+> 结论：官方 creation 走「agent 工具 + /automation 命令」，管理走 REST（桌面只读列表 +
+> pause/resume/delete，纯轮询无 SSE 事件）。桥自建调度器（pi 无原生调度能力），
+> 创建通道复用 approval 扩展同款回调模式。
 
 ## 一、官方架构（anomalyco/opencode@dev 源码实证）
 

@@ -24,6 +24,11 @@ package() {
     install -Dm755 "$BINDIR/pi-bridge" "$pkgdir/usr/bin/pi-bridge"
 
     # 启动器（.ps1 为 Windows 参考，随包附带）
+    # 注入给 pi 子进程的扩展（审批 + automation 工具；桥按 <prefix>/share/pi-bridge/extensions 查找）
+    for ext in "$BINDIR"/extensions/*.js; do
+        install -Dm644 "$ext" "$pkgdir/usr/share/pi-bridge/extensions/$(basename "$ext")"
+    done
+
     install -Dm755 "$startdir/opencode-pi.sh" "$pkgdir/usr/bin/opencode-pi"
     install -Dm644 "$startdir/opencode-pi.ps1" "$pkgdir/usr/share/doc/opencode-pi/opencode-pi.ps1"
 

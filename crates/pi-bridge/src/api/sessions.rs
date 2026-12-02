@@ -309,7 +309,23 @@ pub async fn run_command(
         return api_error(StatusCode::UNPROCESSABLE_ENTITY, "command needs `name`");
     };
     let args = body.get("text").and_then(|v| v.as_str()).unwrap_or("");
-    let message = if args.is_empty() { format!("/{name}") } else { format!("/{name} {args}") };
+    // `/automation` is bridge-side: pi has no such command, so expand it to the creation
+    // template (a replica of opencode's plugin/command/automation.txt, adapted to the
+    // injected `automation` tool from pi-bridge-automation.js).
+    let message = if name == "automation" {
+        format!(
+            "Manage this project's automations.\n\nRequest: {args}\n\n\
+             Use the `automation` tool: action \"create\" to add one, and \"list\", \"pause\", \"resume\" or \"delete\" to manage them (find ids with \"list\"). \
+             Triggers: {{type:\"at\", at: ISO time}} once, {{type:\"every\", every: \"30s/15m/2h/1d\"}}, or {{type:\"cron\", cron: \"m h dom mon dow\"}}, each with an optional tz. \
+             Actions: {{type:\"prompt\", prompt, to:{{session: id}}}} to message a session, {{type:\"prompt\", prompt, to:{{subagent: agent}}}} to run a fresh agent, or {{type:\"shell\", command}}. \
+             Event triggers and code actions are not supported. If the request is empty, list the automations with their name, trigger, status and next run.\n\n\
+             Reply in one line: what changed and when it runs."
+        )
+    } else if args.is_empty() {
+        format!("/{name}")
+    } else {
+        format!("/{name} {args}")
+    };
     let Ok(pi) = session.ensure_live().await else {
         return api_error(StatusCode::BAD_GATEWAY, "could not start the pi agent");
     };

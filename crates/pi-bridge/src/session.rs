@@ -147,6 +147,8 @@ pub struct SessionConfig {
     pub session_dir: PathBuf,
     /// The approval extension injected with `-e` (None → no approval flow).
     pub approval_extension: Option<PathBuf>,
+    /// The automation extension injected with `-e` (None → no `automation` tool).
+    pub automation_extension: Option<PathBuf>,
     /// Base URL the injected extension calls back to (`/internal/permission`).
     pub callback_url: String,
     /// Bearer token the extension presents (the bridge password).
@@ -295,6 +297,12 @@ impl Session {
             if let Some(ext) = &config.approval_extension {
                 args.push("-e".to_string());
                 args.push(ext.display().to_string());
+            }
+            if let Some(ext) = &config.automation_extension {
+                args.push("-e".to_string());
+                args.push(ext.display().to_string());
+            }
+            if config.approval_extension.is_some() || config.automation_extension.is_some() {
                 env.push(("PI_BRIDGE_CALLBACK_URL".to_string(), config.callback_url.clone()));
             }
             (args, env)
@@ -435,6 +443,8 @@ pub struct Registry {
     pub catalog: std::sync::OnceLock<crate::catalog::Catalog>,
     /// The approval extension injected with `-e` (None → no approval flow).
     pub approval_extension: Option<PathBuf>,
+    /// The automation extension injected with `-e` (None → no `automation` tool).
+    pub automation_extension: Option<PathBuf>,
     /// Base URL the injected extension calls back to (`/internal/permission`).
     pub callback_url: String,
     /// Bearer token the extension presents (the bridge password).
@@ -453,6 +463,7 @@ impl Registry {
             cwd: self.cwd.clone(),
             session_dir: self.session_dir.clone(),
             approval_extension: self.approval_extension.clone(),
+            automation_extension: self.automation_extension.clone(),
             callback_url: self.callback_url.clone(),
             callback_token: self.callback_token.clone(),
             safe_tools: self.safe_tools.clone(),
@@ -474,6 +485,12 @@ impl Registry {
         if let Some(ext) = &self.approval_extension {
             args.push("-e".to_string());
             args.push(ext.display().to_string());
+        }
+        if let Some(ext) = &self.automation_extension {
+            args.push("-e".to_string());
+            args.push(ext.display().to_string());
+        }
+        if self.approval_extension.is_some() || self.automation_extension.is_some() {
             env.push(("PI_BRIDGE_CALLBACK_URL".to_string(), self.callback_url.clone()));
         }
         // Test hook: an extra extension for every child (form/dialog flow tests).
@@ -515,6 +532,7 @@ impl Registry {
         cwd: PathBuf,
         session_dir: PathBuf,
         approval_extension: Option<PathBuf>,
+        automation_extension: Option<PathBuf>,
         callback_url: String,
         callback_token: String,
         safe_tools: String,
@@ -527,6 +545,7 @@ impl Registry {
             session_dir,
             catalog: std::sync::OnceLock::new(),
             approval_extension,
+            automation_extension,
             callback_url,
             callback_token,
             safe_tools,
@@ -1603,6 +1622,10 @@ pub fn new_id_pub(prefix: &str) -> String {
     new_id(prefix)
 }
 
+pub fn now_ms_pub() -> i64 {
+    now_ms()
+}
+
 /// The pi→opencode usage normalization, shared with the compaction translation.
 pub fn opencode_tokens_pub(usage: &serde_json::Value) -> serde_json::Value {
     opencode_tokens(usage)
@@ -2132,6 +2155,7 @@ mod subagent_lifecycle_tests {
             "pi".into(),
             dir.clone(),
             dir,
+            None,
             None,
             "http://127.0.0.1:1".into(),
             "token".into(),

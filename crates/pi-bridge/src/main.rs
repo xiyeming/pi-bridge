@@ -13,6 +13,7 @@
 
 mod api;
 mod auth;
+mod automation;
 mod catalog;
 mod discovery;
 mod hub;
@@ -95,6 +96,11 @@ async fn run(cfg: BridgeConfig) -> ExitCode {
         Err(e) => eprintln!("pi-bridge: catalog child unavailable ({e}); /api/model will be empty"),
     }
     eprintln!("pi-bridge: pi binary `{pi_bin}`, sessions in {}", state.registry.session_dir.display());
+    eprintln!(
+        "pi-bridge: extensions: approval={} automation={}",
+        state.registry.approval_extension.as_ref().map(|p| p.display().to_string()).unwrap_or_else(|| "off".into()),
+        state.registry.automation_extension.as_ref().map(|p| p.display().to_string()).unwrap_or_else(|| "off".into()),
+    );
 
     // Registration (`service.json`), with backup/restore of an existing one. Refuse to
     // clobber the registration of a live server.
@@ -114,6 +120,18 @@ async fn run(cfg: BridgeConfig) -> ExitCode {
     // for service.json forever.
     if cfg.register {
         discovery::keep_registered(&state, shutdown_rx.clone());
+    }
+
+    // The automation scheduler: one pass every 30 s (expire, fire what's due, reschedule).
+    {
+        let hub = state.automations.clone();
+        let registry = state.registry.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+                hub.tick(&registry);
+            }
+        });
     }
 
     // Idle shutdown: once a client has connected and then every SSE stream is gone for

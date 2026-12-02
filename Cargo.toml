@@ -18,6 +18,9 @@ base64 = "0.22"
 uuid = { version = "1", features = ["v4", "serde"] }
 portable-pty = "0.8"
 vt100 = "0.16"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+chrono-tz = "0.10"
+cron = "0.15"
 
 [profile.release]
 lto = "thin"
