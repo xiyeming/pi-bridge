@@ -217,7 +217,8 @@ fn resources_of(tool: &str, input: &serde_json::Value) -> Vec<String> {
             .collect::<Vec<_>>()
     };
     match tool {
-        "bash" => pick(&["command"]),
+        // bash 的命令已在 input 区完整展示；resources 再放一遍会重复渲染（权限卡底部
+        // 的 patterns 区），这里只留工具名。文件类工具保留路径——它是 always-allow 的语义对象。
         "write" | "edit" | "patch" => pick(&["filePath", "path", "file"]),
         _ => Vec::new(),
     }
