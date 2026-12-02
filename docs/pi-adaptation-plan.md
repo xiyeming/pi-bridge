@@ -209,7 +209,7 @@ graph LR
 **M3 暂缓项说明**：
 - **inbox**：opencode 的后台任务/排队通知概念，pi 无直接对应（pi 的 steering/follow-up 是会话内消息队列），映射价值低且语义不清 → 桥 404 优雅降级（桌面对应 UI 隐藏）。
 - **subagents**：pi 的子代理由 pi-subagents 以**进程内工具调用**实现，其活动已作为工具执行进度翻译到桌面；桌面的子代理行基于 opencode 的**子会话**模型（session.created + parentID），合成子会话事件保真度差、价值边际 → 暂缓，工具调用视图已可用。
-| **M4 打磨/分发** | automation 映射、web 版后端部署形态（桥独立部署，WASM 前端连远程桥）、桌面内嵌模式（apps/desktop 直接链接桥库）、打包安装器 | 发布二进制 + CI |
+| **M4 打磨/分发** | ✅ 打包安装器（Arch）+ ✅ CI/四平台 release/上游雷达；automation 映射（调研完成，见 `pi-bridge/docs/automation-mapping.md`，待实施）；~~web 版部署形态~~ 与 ~~桌面内嵌模式~~ 已决策放弃（2026-12-02：前者偏离本地主场景，后者违背零侵入原则） | 发布二进制 + CI |
 
 ---
 
