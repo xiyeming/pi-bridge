@@ -142,11 +142,31 @@ async fn run(cfg: BridgeConfig) -> ExitCode {
         let grace = std::time::Duration::from_secs(cfg.idle_shutdown);
         tokio::spawn(async move {
             let mut idle_since: Option<std::time::Instant> = None;
+            let mut defer_logged = false;
             loop {
                 tokio::time::sleep(std::time::Duration::from_secs(15)).await;
                 let active = watch_state.active_streams.load(std::sync::atomic::Ordering::Relaxed);
                 let ever = watch_state.ever_connected.load(std::sync::atomic::Ordering::Relaxed);
                 if !ever || active > 0 {
+                    idle_since = None;
+                    defer_logged = false;
+                    continue;
+                }
+                // Never exit mid-turn: process::exit closes every pi child's stdin, and a pi
+                // reading EOF dies where it stands — an unfinished turn never reaches the
+                // session file, which is exactly the "reopened and lost the last messages"
+                // report. A running turn keeps the bridge alive until it settles.
+                let running = watch_state
+                    .registry
+                    .sessions
+                    .lock()
+                    .map(|sessions| sessions.values().filter(|s| s.is_running()).count())
+                    .unwrap_or(0);
+                if running > 0 {
+                    if !defer_logged {
+                        eprintln!("pi-bridge: idle but {running} turn(s) still running; staying up until they settle");
+                        defer_logged = true;
+                    }
                     idle_since = None;
                     continue;
                 }
@@ -197,6 +217,29 @@ async fn run(cfg: BridgeConfig) -> ExitCode {
         }
     });
     let result = serving.await;
+
+    // SIGTERM (the launcher's takeover) with turns in flight: exiting closes every pi child's
+    // stdin and a pi at EOF dies mid-turn — the unfinished turn never reaches its session file.
+    // Wait, capped, for turns to settle. A replacement bridge started meanwhile refuses the
+    // registration (a live server owns it) and its watchdog takes over once we exit.
+    let deadline = std::time::Instant::now() + Duration::from_secs(600);
+    loop {
+        let running = state
+            .registry
+            .sessions
+            .lock()
+            .map(|sessions| sessions.values().filter(|s| s.is_running()).count())
+            .unwrap_or(0);
+        if running == 0 {
+            break;
+        }
+        if std::time::Instant::now() >= deadline {
+            eprintln!("pi-bridge: shutdown wait capped with {running} turn(s) still running");
+            break;
+        }
+        eprintln!("pi-bridge: shutdown deferred: {running} turn(s) still running");
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    }
 
     if let Some(guard) = registration {
         guard.restore();
