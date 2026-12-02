@@ -22,6 +22,7 @@ mod pi_rpc;
 mod project;
 mod pty;
 mod session;
+mod shells;
 mod state;
 mod subagents;
 

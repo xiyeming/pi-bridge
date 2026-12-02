@@ -7,6 +7,7 @@ mod fs;
 mod permissions;
 mod pty;
 mod sessions;
+mod shells;
 mod vcs;
 
 use std::sync::Arc;
@@ -57,6 +58,10 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/experimental/persistent-pty/{id}/snapshot", get(pty::snapshot))
         .route("/api/experimental/persistent-pty/{id}/connect-token", post(pty::connect_token))
         .route("/api/session/{id}/permission/{request}/reply", post(permissions::reply))
+        .route("/api/session/{id}/shell", post(shells::start))
+        .route("/api/shell", get(shells::list))
+        .route("/api/shell/{id}", get(shells::info).delete(shells::stop))
+        .route("/api/shell/{id}/output", get(shells::output))
         .route("/api/session/{id}/prompt", post(sessions::submit_prompt))
         .route("/api/session/{id}/command", post(sessions::run_command))
         .route("/api/session/{id}/model", post(sessions::switch_model))

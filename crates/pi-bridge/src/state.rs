@@ -32,6 +32,8 @@ pub struct AppState {
     pub permissions: crate::permissions::PermissionHub,
     /// Persistent PTYs: the desktop's terminal panel.
     pub pty: crate::pty::PtyManager,
+    /// Interactive shells (`!command`): the running-work capsule's list and output reads.
+    pub shells: crate::shells::ShellHub,
     /// Live `/api/event` subscriber count. The idle-shutdown watcher exits the bridge once
     /// every client has been gone for `--idle-shutdown` seconds (the desktop closing drops its
     /// SSE stream; a bridge with no clients has nothing to serve).
@@ -101,6 +103,7 @@ impl AppState {
             shutdown,
             permissions: crate::permissions::PermissionHub::default(),
             pty: crate::pty::PtyManager::default(),
+            shells: crate::shells::ShellHub::default(),
             active_streams: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             ever_connected: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             info_degraded_once: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
