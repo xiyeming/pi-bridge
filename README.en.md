@@ -168,17 +168,28 @@ The bridge's behavior is checked line-by-line against the opencode-kit client so
 | Message page `{"data":[...]}` envelope, model key `id` (not `modelID`) | `model/parse.rs` |
 | Session-level model / permission / form / inbox SSE event shapes | `model/transcript.rs` / `pending.rs` |
 
-## Upstream sync
+## Upstream sync (tofu-safe)
 
-The opencode-rune directory stays identical to `origin/dev` (zero intrusion); syncing is a fast-forward:
+Use the one-command sync script (it handles the in-tree PI-PATCH stash/restore and the rune pin policy):
 
 ```sh
-cd opencode-rune && git fetch origin && git merge --ff-only origin/dev
-# Contract tests (red if upstream changed the API surface)
-python3 pi-bridge/scripts/contract-check.py --url <bridge-url> --password <password> --skip-sse
+pi-bridge/scripts/sync-upstream.sh            # merge upstream + follow its rune pin (recommended)
+pi-bridge/scripts/sync-upstream.sh --pin-good # force the last verified good rev (tofu regression fallback)
+
+# After syncing: rebuild + package
+cd ../opencode-rune && cargo build --profile release-thin -p opencode-desktop --no-default-features --features knobs
+cd ../pkg && ./build.sh
 ```
 
-> **Known patch** (whitelist in [`docs/pi-adaptation-plan.md`](docs/pi-adaptation-plan.md) §4.3): upstream Rune's `projectSessionsQuery` cache is never invalidated by `session.deleted` (the official SolidJS app invalidates it; the Rune port missed it), so deleted session rows linger. A 16-line PI-PATCH fixes it; removable once upstream fixes it.
+**rune tofu background**: the rune engine had a CJK glyph rendering defect (some common characters rendered as tofu boxes — rune#3085), bisected to between `8705dbea` (good) and `13a562d9` (text refactor, bad); fixed upstream by `13c24067`. We now follow the latest upstream pin (the fix is in the rev chain); if it regresses, `--pin-good` falls back to the last verified rev `8705dbea` (note: new upstream code may require newer rune features, so pinning back can fail to compile).
+
+**In-tree PI-PATCHes** (whitelist in [`docs/pi-adaptation-plan.md`](docs/pi-adaptation-plan.md) §4.3, kept across upstream syncs):
+
+| Patch | Why |
+| --- | --- |
+| `session.deleted` → `project_sessions.invalidate(&server)` | Upstream provides the invalidation API (issue #1856 adopted) but the call in the event handler is not in yet; without it a deleted session's row lingers on Home |
+| `REUSE_SERVER` works in release builds | 1 line, so a packaged desktop can adopt pi-bridge instead of spawning its own server |
+
 
 ## Development
 

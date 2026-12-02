@@ -167,17 +167,27 @@ systemctl --user enable --now pi-bridge  # 单元文件需按环境生成
 | 消息页 `{"data":[...]}` 信封、模型键名 `id`（非 `modelID`） | `model/parse.rs` |
 | 会话级模型 / 权限 / 表单 / inbox 的 SSE 事件形状 | `model/transcript.rs` / `pending.rs` |
 
-## 上游同步
+## 上游同步（防乱码）
 
-opencode-rune 目录保持与 `origin/dev` 完全一致（零侵入），同步 = fast-forward：
+用一键同步脚本（自动处理树内 PI-PATCH 的 stash/恢复、rune pin 策略）：
 
 ```sh
-cd opencode-rune && git fetch origin && git merge --ff-only origin/dev
-# 契约自测（上游改了 API 面会红灯）
-python3 pi-bridge/scripts/contract-check.py --url <桥地址> --password <密码> --skip-sse
+pi-bridge/scripts/sync-upstream.sh            # 合并上游 + 跟随 rune pin（推荐）
+pi-bridge/scripts/sync-upstream.sh --pin-good # 强制回退到验证过的无乱码 rev（乱码回归兜底）
+
+# 同步后：重建 + 打包
+cd ../opencode-rune && cargo build --profile release-thin -p opencode-desktop --no-default-features --features knobs
+cd ../pkg && ./build.sh
 ```
 
-> **已知补丁**（[`docs/pi-adaptation-plan.md`](docs/pi-adaptation-plan.md) §4.3 白名单）：上游 Rune 的 `projectSessionsQuery` 缓存不被 `session.deleted` 失效（官方 SolidJS 版有失效逻辑，Rune 移植漏了），导致删除的会话行残留。16 行 PI-PATCH 修复，待上游修复后可移除。
+**rune 乱码背景**：rune 引擎曾有 CJK glyph 渲染缺陷（同文档部分汉字渲染为豆腐块，rune#3085），bisect 锁定 `8705dbea`（好）↔ `13a562d9`（text 重构，坏）之间引入；上游已于 `13c24067` 修复。现跟随上游最新 pin（修复已进 rev 链）；若未来回归，`--pin-good` 回退到最后验证点 `8705dbea`（注意：新上游代码可能依赖更新的 rune feature，回退有编译不兼容风险）。
+
+**树内 PI-PATCH**（[`docs/pi-adaptation-plan.md`](docs/pi-adaptation-plan.md) §4.3 白名单，上游同步时保留）：
+
+| 补丁 | 说明 |
+| --- | --- |
+| `session.deleted` → `project_sessions.invalidate(&server)` | 上游已提供失效 API（issue #1856 被采纳），但**事件处理器里的调用**还没进上游；删除的会话行残留首页列表 |
+| `REUSE_SERVER` 允许 release 模式 | 1 行，让打包分发的桌面能收编 pi-bridge |
 
 ## 开发
 
