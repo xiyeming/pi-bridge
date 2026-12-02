@@ -45,7 +45,7 @@ pub async fn start(State(state): State<Arc<AppState>>, Path(id): Path<String>, b
     };
     // The desktop mints the transcript message id itself (`Write::Shell`); the shell gets its own.
     let msg_id = body.get("id").and_then(|v| v.as_str()).filter(|s| !s.is_empty()).map(str::to_owned)
-        .unwrap_or_else(|| format!("msg_{}", uuid::Uuid::new_v4().simple()));
+        .unwrap_or_else(|| crate::session::message_id_at(now_ms()));
     let shell_id = format!("sh_{}", uuid::Uuid::new_v4().simple());
     let entry = state.shells.insert(ShellEntry {
         id: shell_id.clone(),

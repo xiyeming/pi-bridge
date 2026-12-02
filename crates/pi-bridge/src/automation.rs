@@ -370,7 +370,7 @@ impl AutomationHub {
                 match sid {
                     Some(sid) => {
                         registry.queue_prompt(&sid, crate::session::QueuedPrompt {
-                            id: new_id_pub("msg_"),
+                            id: crate::session::message_id_at(crate::session::now_ms_pub()),
                             text: prompt,
                             model: None,
                             images: Vec::new(),

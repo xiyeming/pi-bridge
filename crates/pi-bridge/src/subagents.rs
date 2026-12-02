@@ -192,7 +192,7 @@ pub fn messages_to_mirror(messages: &[Value], vid: &str) -> Vec<Value> {
             ts = last_ts + 1;
         }
         last_ts = ts;
-        let id = format!("msg_{vid}_{n}");
+        let id = crate::session::stable_message_id(ts, &format!("{vid}_{n}"));
         match role {
             "user" => {
                 let text = blocks_text(message);

@@ -178,6 +178,10 @@ pub struct Session {
     inner: Mutex<SessionInner>,
     /// Prompts parked with `delivery:"queue"`, in admission order (`model/inbox.rs`).
     pub inbox: Mutex<Vec<QueuedPrompt>>,
+    /// Last activity (any event for this session), epoch ms: `SessionInfo.time.updated`. The
+    /// desktop's page keys and cache freshness ride on it — frozen at creation, a reopened
+    /// window trusted its offline copy over the server's newer transcript.
+    pub updated_ms: std::sync::atomic::AtomicI64,
 }
 
 /// Bridge-side state of the live assistant message.
@@ -228,6 +232,7 @@ pub struct TranscriptMirror {
 
 impl Session {
     fn new(meta: SessionMeta, config: SessionConfig, pi: Option<PiRpc>, pi_session_path: Option<PathBuf>) -> Self {
+        let meta_created_ms = meta.created_ms;
         Session {
             meta: Mutex::new(meta),
             cost: Mutex::new(0.0),
@@ -237,6 +242,7 @@ impl Session {
             mirror: Mutex::new(TranscriptMirror::default()),
             inner: Mutex::new(SessionInner::default()),
             inbox: Mutex::new(Vec::new()),
+            updated_ms: std::sync::atomic::AtomicI64::new(meta_created_ms),
         }
     }
 
@@ -1073,6 +1079,9 @@ impl Registry {
         if let Some(obj) = data.as_object_mut() {
             obj.insert("sessionID".into(), serde_json::Value::String(sid.to_owned()));
         }
+        if let Some(session) = self.session(sid) {
+            session.updated_ms.store(now_ms(), std::sync::atomic::Ordering::Relaxed);
+        }
         self.hub.publish(ty, data);
     }
 
@@ -1091,7 +1100,7 @@ impl Registry {
         }
 
         if boundary == "message_start" {
-            let mid = new_id("msg_");
+            let mid = message_id_at(now_ms());
             let provider = message.get("provider").and_then(|v| v.as_str()).unwrap_or("").to_owned();
             let model = message.get("model").and_then(|v| v.as_str()).unwrap_or("").to_owned();
             {
@@ -1441,7 +1450,7 @@ impl Registry {
         match pi_ty {
             "compaction_start" => {
                 let evt_id = format!("evt_{evt_suffix}");
-                let msg_id = format!("msg_{evt_suffix}");
+                let msg_id = message_id_at(now_ms());
                 if let Some(session) = self.session(sid)
                     && let Ok(mut inner) = session.inner.lock()
                 {
@@ -1474,7 +1483,7 @@ impl Registry {
                     s.inner.lock().ok().and_then(|inner| inner.compaction.clone())
                 });
                 let (evt_id, msg_id) = msg_compaction
-                    .unwrap_or_else(|| (format!("evt_{evt_suffix}"), format!("msg_{evt_suffix}")));
+                    .unwrap_or_else(|| (format!("evt_{evt_suffix}"), message_id_at(now_ms())));
 
                 let (ty, data) = if aborted {
                     (
@@ -1627,6 +1636,57 @@ impl Registry {
 /// Minted ids shared with the API layer.
 pub fn new_id_pub(prefix: &str) -> String {
     new_id(prefix)
+}
+
+/// A message id as opencode makes them (`Identifier.ascending`, opencode-kit `client/ids.rs`):
+/// `msg_` + 12 hex digits of `ms * 0x1000 + counter` + 14 random base62 chars. They sort
+/// lexicographically by time — the desktop's transcript merge INSERTS BY ID ORDER
+/// (`partition_point(|o| o.id() < m.id())`, `transcript.rs`), so the old random-uuid ids made
+/// new messages sort before old cached ones: the "reopened and the tail is stuck" bug.
+pub fn message_id_at(ms: i64) -> String {
+    use std::sync::Mutex as StdMutex;
+    static LAST: StdMutex<(u64, u64)> = StdMutex::new((0, 0));
+    let ms = ms.max(0) as u64;
+    let counter = {
+        let mut last = LAST.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if last.0 != ms {
+            *last = (ms, 0);
+        }
+        last.1 += 1;
+        last.1
+    };
+    let value = ms.wrapping_mul(0x1000).wrapping_add(counter) & 0xffff_ffff_ffff;
+    format!("msg_{value:012x}{}", random_base62(14))
+}
+
+/// The same shape but deterministic in `seed`: a rebuilt transcript must reproduce the SAME id
+/// for the same source message across bridge restarts (the desktop dedupes by id).
+pub fn stable_message_id(ms: i64, seed: &str) -> String {
+    let ms = ms.max(0) as u64;
+    let value = ms.wrapping_mul(0x1000) & 0xffff_ffff_ffff;
+    // 14 base62 chars from a stable hash of the seed (FNV-1a, rehashed per char).
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in seed.as_bytes() {
+        h ^= u64::from(*b);
+        h = h.wrapping_mul(0x1000_0000_01b3);
+    }
+    const CHARS: &[u8] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+    let mut out = format!("msg_{value:012x}");
+    let mut r = h;
+    for _ in 0..14 {
+        out.push(CHARS[(r % 62) as usize] as char);
+        r = r / 62 + 1; // +1 keeps the stream moving when r hits 0
+    }
+    out
+}
+
+fn random_base62(n: usize) -> String {
+    const CHARS: &[u8] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+    let mut out = String::with_capacity(n);
+    for b in Uuid::new_v4().as_bytes().iter().cycle().take(n) {
+        out.push(CHARS[(*b as usize) % 62] as char);
+    }
+    out
 }
 
 pub fn now_ms_pub() -> i64 {
@@ -1981,7 +2041,7 @@ impl Session {
                                 })
                                 .unwrap_or_default();
                             mirror.messages.push(serde_json::json!({
-                                "id": format!("msg_{entry_id}"),
+                                "id": stable_message_id(timestamp, entry_id),
                                 "type": "user",
                                 "text": text,
                                 "time": { "created": timestamp },
@@ -2026,7 +2086,7 @@ impl Session {
                                 None => serde_json::Value::Null,
                             };
                             mirror.messages.push(serde_json::json!({
-                                "id": format!("msg_{entry_id}"),
+                                "id": stable_message_id(timestamp, entry_id),
                                 "type": "assistant",
                                 "content": content,
                                 "model": model_json,
@@ -2326,5 +2386,41 @@ mod subagent_lifecycle_tests {
         assert_eq!(states.len(), 2);
         assert!(states.iter().any(|(_, s)| *s == ChildState::Completed));
         assert!(states.iter().any(|(_, s)| *s == ChildState::Running));
+    }
+}
+
+#[cfg(test)]
+mod id_ordering_tests {
+    //! The desktop merges transcripts by lexicographic id order (`transcript.rs`
+    //! `partition_point(|o| o.id() < m.id())`): ids must sort by time or a reopened window
+    //! files new messages before old cached ones (the "tail stuck at an old message" bug).
+    use super::*;
+
+    #[test]
+    fn message_ids_sort_by_time() {
+        let morning = message_id_at(1_796_100_000_000);
+        let noon = message_id_at(1_796_140_000_000);
+        let evening = message_id_at(1_796_200_000_000);
+        assert!(morning < noon && noon < evening, "{morning} {noon} {evening}");
+        // Same-millisecond mints stay strictly increasing (the counter).
+        let a = message_id_at(1_796_300_000_000);
+        let b = message_id_at(1_796_300_000_000);
+        assert!(a < b);
+        // The official shape: msg_ + 12 hex + 14 base62 (the 48-bit masked value, as upstream).
+        assert_eq!(morning.len(), 4 + 12 + 14);
+        assert!(morning[4..16].chars().all(|c| c.is_ascii_hexdigit()));
+    }
+
+    #[test]
+    fn stable_ids_reproduce_across_rebuilds() {
+        let a = stable_message_id(1_796_140_000_000, "entry-abc");
+        let b = stable_message_id(1_796_140_000_000, "entry-abc");
+        let c = stable_message_id(1_796_140_000_000, "entry-abd");
+        assert_eq!(a, b);
+        assert_ne!(a, c);
+        assert_eq!(a.len(), 4 + 12 + 14);
+        // 时间序仍由前缀保证
+        let later = stable_message_id(1_796_200_000_000, "entry-abc");
+        assert!(a < later);
     }
 }

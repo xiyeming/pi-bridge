@@ -179,7 +179,7 @@ pub async fn submit_prompt(
         .and_then(|v| v.as_str())
         .filter(|s| !s.is_empty())
         .map(str::to_owned)
-        .unwrap_or_else(|| crate::session::new_id_pub("msg_"));
+        .unwrap_or_else(|| crate::session::message_id_at(crate::session::now_ms_pub()));
 
     // `delivery:"queue"` while a turn runs parks the prompt in the session's inbox
     // (`model/inbox.rs`): no bubble yet — it shows in the queue UI and becomes the user
@@ -749,7 +749,11 @@ fn session_json(state: &AppState, meta: &SessionMeta) -> Value {
         "revert": meta.revert_point.as_ref().map(|m| json!({ "messageID": m })).unwrap_or(Value::Null),
         "time": {
             "created": meta.created_ms,
-            "updated": meta.created_ms,
+            "updated": state
+                .registry
+                .session(&meta.id)
+                .map(|s| s.updated_ms.load(std::sync::atomic::Ordering::Relaxed).max(meta.created_ms))
+                .unwrap_or(meta.created_ms),
             "idle": meta.created_ms,
         },
     })
