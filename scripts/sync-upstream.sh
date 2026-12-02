@@ -46,6 +46,14 @@ fi
 echo "==> 4/5 树内 PI-PATCH 状态:"
 git status --short | head -5 || echo "    （干净）"
 
+# 方案文档副本同步（工作区 docs/ 是权威，仓库副本随 git 分发）
+PLAN_SRC="$(cd "$RUNE/.." && pwd)/docs/pi-adaptation-plan.md"
+PLAN_DST="$(cd "$RUNE/.." && pwd)/pi-bridge/docs/pi-adaptation-plan.md"
+if [ -f "$PLAN_SRC" ] && [ -f "$PLAN_DST" ] && ! cmp -s "$PLAN_SRC" "$PLAN_DST"; then
+    cp "$PLAN_SRC" "$PLAN_DST"
+    echo "==> 已同步方案文档副本 → pi-bridge/docs/pi-adaptation-plan.md"
+fi
+
 echo "==> 5/5 完成。下一步："
 echo "    cargo build --profile release-thin -p opencode-desktop --no-default-features --features knobs"
 echo "    （然后 pkg/build.sh 重新打包）"

@@ -236,6 +236,10 @@ open-pi/
 
 规则：**任何 pi 适配需求先问"能否放桥里"，桥放不下才进树，进树必须走补丁系列流程（4.3）。**
 
+### 4.1.5 一键同步脚本（本地首选）
+
+`pi-bridge/scripts/sync-upstream.sh` 固化了同步流程：fetch → stash 树内 PI-PATCH → fast-forward 合并 → 恢复补丁（冲突自动解）→ rune pin 策略（默认跟随上游；`--pin-good` 回退到验证过的无乱码 rev，用于 rune#3085 类乱码回归）→ 输出重建/打包提示。契约自测 + 重建 + 打包是同步后的固定收尾。
+
 ### 4.2 自动同步流水线（GitHub Actions / 本地定时）
 
 ```
@@ -264,7 +268,9 @@ open-pi/
 
 | 补丁 | 位置 | 原因 |
 |---|---|---|
-| `project_sessions.invalidate()` + session.deleted 调用 | `features/workspace-tools/src/home_project_sessions.rs`、`apps/desktop/src/session/events/incoming.rs`（共 16 行） | **上游 Rune 移植缺陷**：官方 SolidJS 版删除会话时失效 `projectSessionsQuery`，Rune 版漏了——选中项目的会话缓存不被任何服务器事件失效，删除的行被缓存合并回首页列表。桥端已穷尽所有事件（deleted/created/archived/moved 均不触达该缓存；健康周期 503 方案与 SSE 事件投递竞态被否），唯一修复点在桌面侧 |
+| `project_sessions.invalidate()` + session.deleted 调用 | `features/workspace-tools/src/home_project_sessions.rs`、`apps/desktop/src/session/events/incoming.rs`（共 16 行） | **上游 Rune 移植缺陷**：官方 SolidJS 版删除会话时失效 `projectSessionsQuery`，Rune 版漏了——选中项目的会话缓存不被任何服务器事件失效，删除的行被缓存合并回首页列表。桥端已穷尽所有事件（deleted/created/archived/moved 均不触达该缓存；健康周期 503 方案与 SSE 事件投递竞态被否），唯一修复点在桌面侧。已提交上游 issue #1856 |
+| `REUSE_SERVER` 允许 release 模式 | `apps/desktop/src/workspace/servers/sidecar/mod.rs`（1 行） | 原逻辑 `reuse = !packaged && flag(...)` 使 release 构建忽略 `OPENCODE_DESKTOP_REUSE_SERVER`——打包分发的桌面无法收编自定义服务器（pi-bridge）而总是自 spawn。改为 `reuse = flag(...)`（opt-in 环境变量，release 同样生效），release 包的一键启动依赖此补丁 |
+| ~~rune pin 回退至 `8705dbea`~~ **已移除（2026-12-01）** | — | **rune 文本栈 CJK glyph 缺陷**（同文档常用汉字部分渲染为 tofu）曾需 pin 回退。bisect：`8705dbea`（好）↔ `13a562d9`（text refactor，坏）。已报 rune issue #3085；上游在 `13c24067` 前修复（实测同一会话中文全部正常）。现跟上游最新 pin，树回归**零侵入**。注意：上游新代码可能依赖更新的 rune feature（如 `x11`），pin 回退有编译不兼容风险——回归时优先找上游最新 rev 是否已修，回退是最后手段 |
 
 以下为原计划预计（未需要）：
 
