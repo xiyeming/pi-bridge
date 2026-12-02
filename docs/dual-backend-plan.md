@@ -35,7 +35,9 @@ Home 里两个服务器的会话并列；新建会话时选服务器；两个后
 
 ## 三、实施清单
 
-### 1. 启动器改造（`opencode-pi.sh`，~40 行）
+### 1. 启动器改造（`opencode-pi.sh`，~40 行）——已实施，默认并存
+
+> 2026-12-02 起双后端为**默认行为**（`--no-opencode` / `OPENCODE_PI_WITH_OPENCODE=0` 退出）。
 
 ```bash
 # 新开关：--with-opencode（或环境变量 OPENCODE_PI_WITH_OPENCODE=1）

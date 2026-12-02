@@ -4,10 +4,11 @@
 # 流程：清场 → [可选] 启动官方 opencode serve → 启动桥 → 等注册就绪 → 启动桌面收编。
 # 桌面关闭后桥在空闲宽限期（默认 120s）后自动退出。
 #
-# 双后端（docs/dual-backend-plan.md）：
-#   opencode-pi --with-opencode [项目目录]   （或 OPENCODE_PI_WITH_OPENCODE=1）
-# 官方服务以固定端口+固定密码运行（不注册 service.json，不参与收编），
-# 在桌面 Settings › Servers › Add server 手动添加一次后永久可切换。
+# 双后端（docs/dual-backend-plan.md）：默认并存启动官方 opencode serve，
+# 固定端口+固定密码（不注册 service.json，不参与收编），桌面添加一次后永久并存。
+#   opencode-pi [项目目录]              双后端（默认）
+#   opencode-pi --no-opencode           仅 pi 后端
+#   OPENCODE_PI_WITH_OPENCODE=0         同上（环境变量）
 
 set -euo pipefail
 
@@ -19,14 +20,16 @@ BRIDGE_LOG="$STATE_DIR/opencode/pi-bridge.log"
 BACKEND_ENV="$STATE_DIR/opencode/opencode-backend.env"
 BACKEND_LOG="$STATE_DIR/opencode/opencode-serve.log"
 
-WITH_OPENCODE="${OPENCODE_PI_WITH_OPENCODE:-0}"
+WITH_OPENCODE="${OPENCODE_PI_WITH_OPENCODE:-1}"
 PROJECT="$HOME"
 for arg in "$@"; do
     case "$arg" in
         --with-opencode) WITH_OPENCODE=1 ;;
+        --no-opencode) WITH_OPENCODE=0 ;;
         -h|--help)
-            echo "用法: opencode-pi [--with-opencode] [项目目录]" >&2
-            echo "  --with-opencode  并存启动官方 opencode serve（桌面可双后端切换）" >&2
+            echo "用法: opencode-pi [--no-opencode] [项目目录]" >&2
+            echo "  默认并存启动官方 opencode serve（桌面双后端自由切换）；" >&2
+            echo "  --no-opencode  仅 pi 后端" >&2
             exit 0 ;;
         *) PROJECT="$arg" ;;
     esac
@@ -165,6 +168,9 @@ log "启动 opencode-rune 桌面…"
 # 只把非本脚本开关的参数透传给桌面。
 DESKTOP_ARGS=()
 for arg in "$@"; do
-    [ "$arg" = "--with-opencode" ] || DESKTOP_ARGS+=("$arg")
+    case "$arg" in
+        --with-opencode|--no-opencode) ;;
+        *) DESKTOP_ARGS+=("$arg") ;;
+    esac
 done
 exec env OPENCODE_DESKTOP_REUSE_SERVER=1 "$DESKTOP_BIN" ${DESKTOP_ARGS:+"${DESKTOP_ARGS[@]}"}

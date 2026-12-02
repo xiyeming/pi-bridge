@@ -90,10 +90,11 @@ opencode-pi ~/your-repo    # 桥在项目目录运行；不带参数则用 $HOME
 
 ### 双后端切换（pi ↔ 官方 opencode）
 
-桌面原生支持多服务器，可以让 pi-bridge 与官方 `opencode serve` 并存，在会话级自由切换：
+桌面原生支持多服务器：启动器**默认并存启动**官方 `opencode serve`，两个后端同时在线、会话级自由切换：
 
 ```sh
-opencode-pi --with-opencode        # 或 OPENCODE_PI_WITH_OPENCODE=1
+opencode-pi                   # 双后端并存（默认）
+opencode-pi --no-opencode     # 仅 pi 后端
 ```
 
 启动器会以**固定端口 + 固定密码**拉起官方服务（默认 `127.0.0.1:4096`，凭据存于
