@@ -367,17 +367,25 @@ impl Session {
 
     /// Appends the user bubble; `false` when the id is already there (a desktop retry of the
     /// same prompt must not mint a second bubble).
-    pub fn push_user_message(&self, id: &str, text: &str) -> bool {
+    /// Appends the user bubble; `false` when the id is already there (a desktop retry of the
+    /// same prompt must not mint a second bubble). With display attachments (`{type:"file", mime, name, data}`):
+    /// the desktop renders a sent image from these after a refetch (`parse_attachments` on the
+    /// message's `files`), else a reopened window shows a broken-image placeholder.
+    pub fn push_user_message_with_files(&self, id: &str, text: &str, files: &[serde_json::Value]) -> bool {
         if let Ok(mut mirror) = self.mirror.lock() {
             if mirror.messages.iter().any(|m| m.get("id").and_then(|i| i.as_str()) == Some(id)) {
                 return false;
             }
-            mirror.messages.push(serde_json::json!({
+            let mut message = serde_json::json!({
                 "id": id,
                 "type": "user",
                 "text": text,
                 "time": { "created": now_ms() },
-            }));
+            });
+            if !files.is_empty() {
+                message["files"] = serde_json::Value::Array(files.to_vec());
+            }
+            mirror.messages.push(message);
             return true;
         }
         false
@@ -912,7 +920,11 @@ impl Registry {
         let Some(item) = next else { return };
         self.persist_inboxes();
         self.publish(sid, "session.inbox.delivered", serde_json::json!({ "inboxID": item.id }));
-        if session.push_user_message(&item.id, &item.text) {
+        let display: Vec<serde_json::Value> = item.images.iter().map(|img| {
+            let mime = img.get("mimeType").and_then(|m| m.as_str()).unwrap_or("image/png");
+            serde_json::json!({ "type": "file", "mime": mime, "name": "image", "data": img.get("data").cloned().unwrap_or(serde_json::Value::Null) })
+        }).collect();
+        if session.push_user_message_with_files(&item.id, &item.text, &display) {
             session.set_title_if_new(&item.text);
             self.publish(sid, "session.user.message", serde_json::json!({
                 "messageID": item.id,
@@ -2040,12 +2052,35 @@ impl Session {
                                     blocks.iter().filter_map(|b| b.get("text").and_then(|t| t.as_str())).collect::<Vec<_>>().join("")
                                 })
                                 .unwrap_or_default();
-                            mirror.messages.push(serde_json::json!({
+                            // pi keeps sent images as ImageContent blocks in the session file;
+                            // surface them as display attachments (`files`) or a reopened
+                            // window shows a broken-image placeholder for that message.
+                            let files: Vec<serde_json::Value> = message
+                                .get("content")
+                                .and_then(|c| c.as_array())
+                                .map(|blocks| {
+                                    blocks
+                                        .iter()
+                                        .filter(|b| b.get("type").and_then(|t| t.as_str()) == Some("image"))
+                                        .filter_map(|b| {
+                                            let data = b.get("data").and_then(|d| d.as_str())?;
+                                            let mime = b.get("mimeType").and_then(|m| m.as_str()).unwrap_or("image/png");
+                                            let ext = mime.rsplit('/').next().unwrap_or("png");
+                                            Some(serde_json::json!({ "type": "file", "mime": mime, "name": format!("image.{ext}"), "data": data }))
+                                        })
+                                        .collect()
+                                })
+                                .unwrap_or_default();
+                            let mut user_message = serde_json::json!({
                                 "id": stable_message_id(timestamp, entry_id),
                                 "type": "user",
                                 "text": text,
                                 "time": { "created": timestamp },
-                            }));
+                            });
+                            if !files.is_empty() {
+                                user_message["files"] = serde_json::Value::Array(files);
+                            }
+                            mirror.messages.push(user_message);
                         }
                         "assistant" => {
                             let mut content = Vec::new();

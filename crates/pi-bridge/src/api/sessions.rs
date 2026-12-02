@@ -162,7 +162,7 @@ pub async fn submit_prompt(
     // Attachments (`Prompt.files`, `prompt.rs FileInput`): blobs ride as `data:` URLs. Images
     // go to pi as ImageContent blocks (`rpc-commands.md` prompt.images); other blobs land in
     // the tmp dir and are named on `Attached file:` lines so the model can read them.
-    let (images, extra_lines) = parse_prompt_files(&state, &body);
+    let (images, display_files, extra_lines) = parse_prompt_files(&state, &body);
     let text_owned;
     let text = if extra_lines.is_empty() {
         text
@@ -195,7 +195,7 @@ pub async fn submit_prompt(
         return (StatusCode::OK, Json(json!({ "data": { "id": message_id } }))).into_response();
     }
 
-    if session.push_user_message(&message_id, text) {
+    if session.push_user_message_with_files(&message_id, text, &display_files) {
         session.set_title_if_new(text);
         state.registry.persist();
         state.registry.hub.publish(
@@ -607,11 +607,12 @@ pub async fn interrupt_session(State(state): State<Arc<AppState>>, Path(id): Pat
 /// blocks, other data-URL blobs land under the tmp dir and come back as `Attached file:` lines.
 /// `file://`/`media:` URIs stay the server's own business (path attachments already ride in the
 /// text as `Attached file:` lines the desktop composed).
-fn parse_prompt_files(state: &AppState, body: &Value) -> (Vec<Value>, Vec<String>) {
+fn parse_prompt_files(state: &AppState, body: &Value) -> (Vec<Value>, Vec<Value>, Vec<String>) {
     use base64::Engine as _;
     let mut images = Vec::new();
+    let mut display = Vec::new();
     let mut lines = Vec::new();
-    let Some(files) = body.get("files").and_then(|f| f.as_array()) else { return (images, lines) };
+    let Some(files) = body.get("files").and_then(|f| f.as_array()) else { return (images, display, lines) };
     for file in files {
         let Some(rest) = file.get("uri").and_then(|u| u.as_str()).and_then(|u| u.strip_prefix("data:")) else { continue };
         let Some((meta, data)) = rest.split_once(',') else { continue };
@@ -627,6 +628,11 @@ fn parse_prompt_files(state: &AppState, body: &Value) -> (Vec<Value>, Vec<String
             .unwrap_or_else(|| "application/octet-stream".into());
         if mime.starts_with("image/") {
             images.push(json!({ "type": "image", "data": data, "mimeType": mime }));
+            // The transcript mirror keeps a display copy (`model/attachment.rs parse_attachment`
+            // reads `{type:"file", mime, name, data}`), or a reopened window shows a broken
+            // image placeholder where the local echo had the picture.
+            let name = file.get("name").and_then(|n| n.as_str()).unwrap_or("image");
+            display.push(json!({ "type": "file", "mime": mime, "name": name, "data": data }));
             continue;
         }
         let name = file.get("name").and_then(|n| n.as_str()).unwrap_or("file");
@@ -639,7 +645,7 @@ fn parse_prompt_files(state: &AppState, body: &Value) -> (Vec<Value>, Vec<String
             lines.push(format!("Attached file: {}", path.display()));
         }
     }
-    (images, lines)
+    (images, display, lines)
 }
 
 /// `GET /api/session/{id}/inbox` — parked prompts (`Inbox::replace` reads `{id, type, payload,
@@ -695,7 +701,11 @@ pub async fn patch_inbox_item(
             state.registry.persist_inboxes();
             state.registry.hub.publish("session.inbox.delivery.changed", json!({ "sessionID": id, "inboxID": item, "delivery": "steer" }));
             state.registry.hub.publish("session.inbox.delivered", json!({ "sessionID": id, "inboxID": item }));
-            if session.push_user_message(&queued.id, &queued.text) {
+            let display: Vec<Value> = queued.images.iter().map(|img| {
+                let mime = img.get("mimeType").and_then(|m| m.as_str()).unwrap_or("image/png");
+                json!({ "type": "file", "mime": mime, "name": "image", "data": img.get("data").cloned().unwrap_or(Value::Null) })
+            }).collect();
+            if session.push_user_message_with_files(&queued.id, &queued.text, &display) {
                 state.registry.hub.publish("session.user.message", json!({
                     "sessionID": id, "messageID": queued.id, "text": queued.text, "time": { "created": session.created_ms() },
                 }));
