@@ -45,6 +45,12 @@
 | **终端面板** | persistent-pty：桌面终端标签 → 桥托管的真实 shell（WebSocket 流式） |
 | **图片预览** | pi 工具结果里的图片（截图等）→ 桌面附件预览 |
 | **命令列表** | pi 的扩展命令 / 提示模板 / 技能 → 桌面 `/` 命令面板，斜杠命令直接执行 |
+| **思考级别** | 桌面模型选择器的 effort 菜单（off/minimal/low/medium/high）→ pi `set_thinking_level`，随会话持久、冷恢复重放；`/thinking` 命令可查看/循环 |
+| **成本对账** | 回合/压缩结束用 pi `get_session_stats` 对账总成本（含工具上报、压缩及 pi 1.8 `pi.appendUsage()` 的子代理用量），`session.usage.updated` 实时推送 |
+| **MCP 管理** | 桌面 MCP 设置/连接页 ↔ pi 的 `~/.pi/agent/mcp.json` 与 `<项目>/.pi/mcp.json`（项目覆盖规则同 pi）；开关后回收空闲子进程使配置生效 |
+| **原生 fork** | `POST /fork` 走 pi RPC `fork`（子进程原生分支并切换），承接新文件为新桌面会话；RPC 不可用时自动回退 JSONL 复制 |
+| **pi 级控制命令** | `/export`（export_html 导出 HTML）、`/auto-compact`、`/auto-retry`、`/steering`、`/follow-up`、`/clear-queue`（桥内 inbox + pi 队列），反馈以合成消息出现在时间线 |
+| **改名同步** | 桌面重命名会话 → pi `set_session_name`（活子进程即发，冷会话在下次唤醒时补写） |
 | **compact / fork / revert** | 上下文压缩、会话分叉（含边界截断）、回滚（两段式 stage / commit） |
 | **模型目录** | pi 配置的供应商 / 模型（`get_available_models`）→ 桌面模型选择器 |
 | **多项目** | 主页添加项目即解析注册（resolve-or-create），会话/终端/fs 按项目隔离，pi 子进程在项目目录运行 |

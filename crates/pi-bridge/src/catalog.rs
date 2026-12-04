@@ -12,6 +12,8 @@ use std::path::Path;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+use serde_json::json;
+
 use crate::pi_rpc::PiRpc;
 
 pub struct Catalog {
@@ -66,13 +68,21 @@ impl Catalog {
         let mut list: Vec<serde_json::Value> = raw
             .iter()
             .map(|m| {
-                serde_json::json!({
+                // Reasoning models expose pi's thinking levels as the picker's efforts:
+                // the desktop sends the chosen one back as `model.variant`, which the
+                // session route maps to `set_thinking_level` (pi docs rpc-commands.md).
+                let reasoning = m.get("reasoning").and_then(|r| r.as_bool()).unwrap_or(false);
+                let mut entry = serde_json::json!({
                     "id": m.get("id").cloned().unwrap_or(serde_json::Value::Null),
                     "providerID": m.get("provider").cloned().unwrap_or(serde_json::Value::Null),
                     "name": m.get("name").cloned().unwrap_or(serde_json::Value::Null),
                     "capabilities": { "tools": true },
                     "limit": { "context": m.get("contextWindow").cloned().unwrap_or(serde_json::Value::Null) },
-                })
+                });
+                if reasoning {
+                    entry["variants"] = json!(["off", "minimal", "low", "medium", "high"]);
+                }
+                entry
             })
             .collect();
         let effective = self.effective_default().await;
@@ -154,10 +164,27 @@ impl Catalog {
                     .collect()
             })
             .unwrap_or_default();
-        if let Ok(mut guard) = self.commands_cache.lock() {
-            *guard = Some((Instant::now(), commands.clone()));
+        // Bridge-side commands: pi controls that the model must not see as prompts. A user
+        // skill with the same name is shadowed by the bridge (dispatch checks these first).
+        let bridge = [
+            ("export", "Export the session to an HTML file (pi export_html)"),
+            ("thinking", "Show or set the thinking level: /thinking [off|minimal|low|medium|high]"),
+            ("auto-compact", "Toggle auto compaction: /auto-compact [on|off]"),
+            ("auto-retry", "Toggle auto retry on transient errors: /auto-retry [on|off]"),
+            ("steering", "Show or set steering delivery: /steering [all|one-at-a-time]"),
+            ("follow-up", "Show or set follow-up delivery: /follow-up [all|one-at-a-time]"),
+            ("clear-queue", "Clear queued messages (bridge inbox + pi steering/follow-up)"),
+        ];
+        let mut all = commands;
+        for (name, description) in bridge {
+            if !all.iter().any(|c| c["name"] == name) {
+                all.push(serde_json::json!({ "name": name, "description": description }));
+            }
         }
-        commands
+        if let Ok(mut guard) = self.commands_cache.lock() {
+            *guard = Some((Instant::now(), all.clone()));
+        }
+        all
     }
 
     async fn raw_models(&self) -> Result<Vec<serde_json::Value>, String> {

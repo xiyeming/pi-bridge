@@ -1,5 +1,6 @@
 //! Session REST endpoints: create/list/read/prompt/interrupt, backed by the pi registry.
 
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use axum::{
@@ -297,6 +298,66 @@ pub async fn fork_session(
     };
     let before = body.get("before").and_then(|v| v.as_str()).filter(|s| !s.is_empty());
     let new_id = format!("ses_fork{}", uuid::Uuid::new_v4().simple());
+
+    // Native path (pi RPC `fork`): the child itself branches from the entry and switches onto
+    // the new session file; the original file stays untouched. `before` is a bridge message id
+    // (`msg_<piEntryId>`), so the entry id is the suffix.
+    if let Some(entry_id) = before.and_then(|id| id.strip_prefix("msg_").map(str::to_owned)) {
+        match session.ensure_live().await {
+            Ok(pi) => {
+                let forked = pi.request(json!({ "type": "fork", "entryId": entry_id })).await;
+                let forked_ok = matches!(&forked, Ok(r) if r.success && r.data.get("cancelled") != Some(&json!(true)));
+                if forked_ok {
+                    // pi switched the child onto the fork; read the new file from its state.
+                    let state_now = pi.request(json!({ "type": "get_state" })).await;
+                    let new_path = state_now.ok().filter(|s| s.success).and_then(|s| {
+                        s.data
+                            .get("sessionFile")
+                            .and_then(|p| p.as_str())
+                            .map(PathBuf::from)
+                    });
+                    if let Some(new_path) = new_path {
+                        let same_file = session
+                            .pi_session_path()
+                            .map(|old| old == new_path)
+                            .unwrap_or(false);
+                        if !same_file {
+                            match session.adopt_fork(&state.registry, &new_id, pi.clone(), new_path) {
+                                Ok(forked_session) => {
+                                    // The child belongs to the fork now; this session goes cold
+                                    // and respawns on its own (unchanged) file on next use.
+                                    session.detach_child();
+                                    let Ok(meta) = forked_session.meta.lock().map(|m| m.clone()) else {
+                                        return api_error(StatusCode::INTERNAL_SERVER_ERROR, "session meta poisoned");
+                                    };
+                                    state.registry.hub.publish(
+                                        "session.created",
+                                        json!({
+                                            "sessionID": meta.id,
+                                            "projectID": state.projects.resolve(&meta.directory).id,
+                                            "title": meta.title,
+                                            "time": { "created": meta.created_ms },
+                                        }),
+                                    );
+                                    return (StatusCode::OK, Json(session_json(&state, &meta))).into_response();
+                                }
+                                Err(e) => eprintln!("pi-bridge: native fork adopt failed: {e}; falling back"),
+                            }
+                        } else {
+                            eprintln!("pi-bridge: native fork left the same session file; falling back");
+                        }
+                    } else {
+                        eprintln!("pi-bridge: native fork state read failed; falling back");
+                    }
+                }
+                // The child may have switched or half-forked; safest is to detach it so this
+                // session respawns on its authoritative stored path.
+                session.detach_child();
+            }
+            Err(e) => eprintln!("pi-bridge: native fork could not warm the child: {e}; falling back"),
+        }
+    }
+
     let forked = session.fork_from(&state.registry, &new_id, before);
     let (forked_session, _path) = match forked {
         Ok(ok) => ok,
@@ -332,6 +393,11 @@ pub async fn run_command(
         return api_error(StatusCode::UNPROCESSABLE_ENTITY, "command needs `name`");
     };
     let args = body.get("text").and_then(|v| v.as_str()).unwrap_or("");
+    // Bridge-side commands: things pi has no slash command for (they would only confuse the
+    // model as prompts). Each answers with a `session.synthetic` notice, like a finished shell.
+    if let Some(response) = run_bridge_command(&state, &session, name, args).await {
+        return response;
+    }
     // `/automation` is bridge-side: pi has no such command, so expand it to the creation
     // template (a replica of opencode's plugin/command/automation.txt, adapted to the
     // injected `automation` tool from pi-bridge-automation.js).
@@ -360,6 +426,227 @@ pub async fn run_command(
     }
 }
 
+/// Bridge-side `/` commands (`run_command` dispatches before forwarding to pi). Each answers
+/// with a `session.synthetic` notice (source "bridge" renders as plain text in the timeline,
+/// `model/notice.rs` — not shell/subagent/codemode, no jobID); `None` falls through to pi.
+async fn run_bridge_command(
+    state: &Arc<AppState>,
+    session: &Arc<crate::session::Session>,
+    name: &str,
+    args: &str,
+) -> Option<Response> {
+    let sid = session.meta.lock().ok()?.id.clone();
+    let arg = args.trim().to_owned();
+    // Sends the timeline notice; the command itself never prompts the model.
+    let notice = |text: String| {
+        state.registry.hub.publish(
+            "session.synthetic",
+            json!({
+                "sessionID": sid,
+                "id": format!("evt_{}", uuid::Uuid::new_v4().simple()),
+                "text": "",
+                "description": text,
+                "metadata": { "source": "bridge", "state": "completed" },
+            }),
+        );
+    };
+    let pi_for = || async { session.ensure_live().await };
+
+    match name {
+        // /export [no args] — pi's export_html into the bridge state dir; the notice carries
+        // the path so the desktop timeline shows where the file landed.
+        "export" => {
+            let Ok(pi) = pi_for().await else {
+                notice("export failed: could not start the pi agent".into());
+                return Some((StatusCode::BAD_GATEWAY, Json(json!({ "error": "no pi agent" }))).into_response());
+            };
+            let dir = state.registry.session_dir.join("exports");
+            let _ = std::fs::create_dir_all(&dir);
+            let stamp = crate::session::chrono_like_timestamp();
+            let path = dir.join(format!("{stamp}-{sid}.html"));
+            let resp = pi
+                .request_with_timeout(
+                    json!({ "type": "export_html", "outputPath": path.display().to_string() }),
+                    std::time::Duration::from_secs(120),
+                )
+                .await;
+            match resp {
+                Ok(r) if r.success => {
+                    let written = r
+                        .data
+                        .get("path")
+                        .and_then(|p| p.as_str())
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| path.to_string_lossy().to_string());
+                    notice(format!("会话已导出: {written}"));
+                    Some((StatusCode::OK, Json(json!({}))).into_response())
+                }
+                Ok(r) => {
+                    notice(format!("导出失败: {}", r.error.unwrap_or_else(|| "unknown".into())));
+                    Some((StatusCode::BAD_REQUEST, Json(json!({}))).into_response())
+                }
+                Err(e) => {
+                    notice(format!("导出失败: {e}"));
+                    Some((StatusCode::BAD_GATEWAY, Json(json!({}))).into_response())
+                }
+            }
+        }
+        // /thinking [off|minimal|low|medium|high] — no arg cycles pi's levels.
+        "thinking" => {
+            let Ok(pi) = pi_for().await else {
+                return Some((StatusCode::BAD_GATEWAY, Json(json!({ "error": "no pi agent" }))).into_response());
+            };
+            let resp = if arg.is_empty() {
+                pi.request(json!({ "type": "cycle_thinking_level" })).await
+            } else {
+                pi.request(json!({ "type": "set_thinking_level", "level": arg })).await
+            };
+            match resp {
+                Ok(r) if r.success => {
+                    let level = pi
+                        .request(json!({ "type": "get_state" }))
+                        .await
+                        .ok()
+                        .filter(|s| s.success)
+                        .and_then(|s| s.data.get("thinkingLevel").and_then(|t| t.as_str()).map(str::to_owned))
+                        .unwrap_or_else(|| if arg.is_empty() { "cycled".into() } else { arg.clone() });
+                    session.set_thinking_level(if level == "cycled" { None } else { Some(level.clone()) });
+                    notice(format!("Thinking level: {level}"));
+                    Some((StatusCode::OK, Json(json!({}))).into_response())
+                }
+                Ok(r) => {
+                    notice(format!("thinking 被拒绝: {}", r.error.unwrap_or_else(|| "model 不支持".into())));
+                    Some((StatusCode::BAD_REQUEST, Json(json!({}))).into_response())
+                }
+                Err(e) => Some((StatusCode::BAD_GATEWAY, Json(json!({ "error": e }))).into_response()),
+            }
+        }
+        // /auto-compact on|off — no arg toggles via get_state.autoCompactionEnabled.
+        "auto-compact" => {
+            let Ok(pi) = pi_for().await else {
+                return Some((StatusCode::BAD_GATEWAY, Json(json!({ "error": "no pi agent" }))).into_response());
+            };
+            let current = pi
+                .request(json!({ "type": "get_state" }))
+                .await
+                .ok()
+                .filter(|s| s.success)
+                .and_then(|s| s.data.get("autoCompactionEnabled").and_then(|t| t.as_bool()));
+            let enable = match arg.as_str() {
+                "on" => true,
+                "off" => false,
+                "" => !current.unwrap_or(true),
+                _ => {
+                    notice("用法: /auto-compact on|off".into());
+                    return Some((StatusCode::OK, Json(json!({}))).into_response());
+                }
+            };
+            match pi.request(json!({ "type": "set_auto_compaction", "enabled": enable })).await {
+                Ok(r) if r.success => {
+                    notice(format!("自动压缩 {}", if enable { "开启" } else { "关闭" }));
+                    Some((StatusCode::OK, Json(json!({}))).into_response())
+                }
+                Ok(r) => {
+                    notice(format!("set_auto_compaction 被拒绝: {:?}", r.error));
+                    Some((StatusCode::BAD_REQUEST, Json(json!({}))).into_response())
+                }
+                Err(e) => Some((StatusCode::BAD_GATEWAY, Json(json!({ "error": e }))).into_response()),
+            }
+        }
+        // /auto-retry on|off — pi's get_state does not report retry state, so no-arg shows usage.
+        "auto-retry" => {
+            let enable = match arg.as_str() {
+                "on" => true,
+                "off" => false,
+                _ => {
+                    notice("用法: /auto-retry on|off".into());
+                    return Some((StatusCode::OK, Json(json!({}))).into_response());
+                }
+            };
+            let Ok(pi) = pi_for().await else {
+                return Some((StatusCode::BAD_GATEWAY, Json(json!({ "error": "no pi agent" }))).into_response());
+            };
+            match pi.request(json!({ "type": "set_auto_retry", "enabled": enable })).await {
+                Ok(r) if r.success => {
+                    notice(format!("自动重试 {}", if enable { "开启" } else { "关闭" }));
+                    Some((StatusCode::OK, Json(json!({}))).into_response())
+                }
+                Ok(r) => {
+                    notice(format!("set_auto_retry 被拒绝: {:?}", r.error));
+                    Some((StatusCode::BAD_REQUEST, Json(json!({}))).into_response())
+                }
+                Err(e) => Some((StatusCode::BAD_GATEWAY, Json(json!({ "error": e }))).into_response()),
+            }
+        }
+        // /steering all|one-at-a-time — no arg reports the current mode.
+        "steering" | "follow-up" => {
+            let Ok(pi) = pi_for().await else {
+                return Some((StatusCode::BAD_GATEWAY, Json(json!({ "error": "no pi agent" }))).into_response());
+            };
+            if arg.is_empty() {
+                let mode = pi
+                    .request(json!({ "type": "get_state" }))
+                    .await
+                    .ok()
+                    .filter(|s| s.success)
+                    .and_then(|s| {
+                        let key = if name == "steering" { "steeringMode" } else { "followUpMode" };
+                        s.data.get(key).and_then(|m| m.as_str()).map(str::to_owned)
+                    })
+                    .unwrap_or_else(|| "unknown".into());
+                let label = if name == "steering" { "Steering" } else { "Follow-up" };
+                notice(format!("{label} mode: {mode}"));
+                return Some((StatusCode::OK, Json(json!({}))).into_response());
+            }
+            if arg != "all" && arg != "one-at-a-time" {
+                let label = if name == "steering" { "/steering" } else { "/follow-up" };
+                notice(format!("用法: {label} all|one-at-a-time"));
+                return Some((StatusCode::OK, Json(json!({}))).into_response());
+            }
+            let cmd = if name == "steering" {
+                json!({ "type": "set_steering_mode", "mode": arg })
+            } else {
+                json!({ "type": "set_follow_up_mode", "mode": arg })
+            };
+            match pi.request(cmd).await {
+                Ok(r) if r.success => {
+                    let label = if name == "steering" { "Steering" } else { "Follow-up" };
+                    notice(format!("{label} mode: {arg}"));
+                    Some((StatusCode::OK, Json(json!({}))).into_response())
+                }
+                Ok(r) => {
+                    notice(format!("mode 被拒绝: {:?}", r.error));
+                    Some((StatusCode::BAD_REQUEST, Json(json!({}))).into_response())
+                }
+                Err(e) => Some((StatusCode::BAD_GATEWAY, Json(json!({ "error": e }))).into_response()),
+            }
+        }
+        // /clear-queue — the bridge's parked inbox AND pi's internal steering/follow-up queue.
+        "clear-queue" => {
+            let parked = state.registry.clear_all_queued(&sid);
+            let mut text = if parked > 0 {
+                format!("已清除 {parked} 条排队消息")
+            } else {
+                "桥侧无排队消息".to_owned()
+            };
+            if let Some(pi) = session.pi() {
+                if let Ok(r) = pi.request(json!({ "type": "clear_queue" })).await {
+                    if r.success {
+                        let steer = r.data.pointer("/steering").and_then(|v| v.as_array()).map(|a| a.len()).unwrap_or(0);
+                        let follow = r.data.pointer("/followUp").and_then(|v| v.as_array()).map(|a| a.len()).unwrap_or(0);
+                        if steer + follow > 0 {
+                            text.push_str(&format!("；pi 侧清除 steering×{steer}、follow-up×{follow}"));
+                        }
+                    }
+                }
+            }
+            notice(text);
+            Some((StatusCode::OK, Json(json!({}))).into_response())
+        }
+        _ => None,
+    }
+}
+
 /// `PATCH /api/session/{id}` — `session.update`: the desktop's rename sends `{"title": …}`.
 /// Applies the title (and persists) and returns the updated SessionInfo.
 pub async fn update_session(
@@ -376,6 +663,15 @@ pub async fn update_session(
         meta.title = title.to_owned();
     }
     state.registry.persist();
+    // Keep pi's own session listing in sync (`set_session_name`): a live child gets it now;
+    // a cold session stashes it for `ensure_live` to apply when the child warms.
+    if let Some(title) = body.get("title").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+        if let Some(pi) = session.pi() {
+            let _ = pi.send_only(json!({ "type": "set_session_name", "name": title }));
+        } else if let Ok(mut slot) = session.pending_name.lock() {
+            *slot = Some(title.to_owned());
+        }
+    }
     let Ok(meta) = session.meta.lock().map(|m| m.clone()) else {
         return api_error(StatusCode::INTERNAL_SERVER_ERROR, "session meta poisoned");
     };
@@ -527,11 +823,31 @@ pub async fn switch_model(
     let Ok(pi) = session.ensure_live().await else {
         return api_error(StatusCode::BAD_GATEWAY, "could not start the pi agent");
     };
+    // The desktop's model picker carries the effort as `model.variant` ("default" = pi's own
+    // thinking level); map it to pi's `set_thinking_level` and remember it for cold restarts.
+    let variant = model
+        .get("variant")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_owned();
+    let thinking = (!variant.is_empty() && variant != "default").then_some(variant.clone());
     match pi
         .request(serde_json::json!({ "type": "set_model", "provider": provider, "modelId": model_id }))
         .await
     {
         Ok(resp) if resp.success => {
+            if let Some(level) = &thinking {
+                match pi.request(serde_json::json!({ "type": "set_thinking_level", "level": level })).await {
+                    Ok(r) if r.success => session.set_thinking_level(thinking.clone()),
+                    Ok(r) => {
+                        eprintln!("pi-bridge: set_thinking_level({level}) rejected: {:?}", r.error);
+                        session.set_thinking_level(None);
+                    }
+                    Err(e) => eprintln!("pi-bridge: set_thinking_level({level}) failed: {e}"),
+                }
+            } else {
+                session.set_thinking_level(None);
+            }
             session.set_model(provider, model_id);
             state.registry.persist();
             // `apply_selected` routes by `data.sessionID` — without it the desktop never
@@ -539,11 +855,15 @@ pub async fn switch_model(
             // (top-level `id` is copied into `data.eventID` by the client's `event_line`,
             // which is what the notice renderer dedups on.)
             let event_id = format!("evt_{}", uuid::Uuid::new_v4().simple());
+            let mut model_ref = json!({ "id": model_id, "providerID": provider });
+            if let Some(level) = &thinking {
+                model_ref["variant"] = json!(level);
+            }
             state.registry.hub.publish_with_id(
                 "session.model.selected",
                 json!({
                     "sessionID": id,
-                    "model": { "id": model_id, "providerID": provider },
+                    "model": model_ref,
                 }),
                 event_id,
             );

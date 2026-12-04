@@ -39,7 +39,7 @@ use crate::hub::Hub;
 use crate::pi_rpc::{PiEvent, PiRpc};
 
 /// `2026-11-30T05-34-28-507Z` 形状的本地时间戳（pi 会话文件命名同款）。
-fn chrono_like_timestamp() -> String {
+pub(crate) fn chrono_like_timestamp() -> String {
     // 无 chrono 依赖：从 epoch 毫秒推算 UTC 日历（days_from_civil 的逆）。
     let ms = now_ms();
     let secs = ms / 1000;
@@ -162,10 +162,16 @@ pub struct SessionConfig {
 struct Runtime {
     pi: Option<PiRpc>,
     pi_session_path: Option<PathBuf>,
+    /// The bridge-applied thinking level (pi `set_thinking_level`), reapplied when a cold
+    /// session's child warms; `None` keeps pi's own default.
+    thinking: Option<String>,
 }
 
 pub struct Session {
     pub meta: Mutex<SessionMeta>,
+    /// A rename that arrived while the session was cold (`pending_name` mirrors it in the
+    /// runtime once a child exists).
+    pub pending_name: Mutex<Option<String>>,
     /// Running total cost (USD), summed from step usages; reported as `SessionInfo.cost` and
     /// pushed via `session.usage.updated`.
     pub cost: Mutex<f64>,
@@ -238,7 +244,8 @@ impl Session {
             cost: Mutex::new(0.0),
             config,
             config_slot: Mutex::new(std::sync::Weak::new()),
-            runtime: Mutex::new(Runtime { pi, pi_session_path }),
+            runtime: Mutex::new(Runtime { pi, pi_session_path, thinking: None }),
+            pending_name: Mutex::new(None),
             mirror: Mutex::new(TranscriptMirror::default()),
             inner: Mutex::new(SessionInner::default()),
             inbox: Mutex::new(Vec::new()),
@@ -269,6 +276,30 @@ impl Session {
     /// The session file pi writes (known shortly after the child boots).
     pub fn pi_session_path(&self) -> Option<PathBuf> {
         self.runtime.lock().ok().and_then(|r| r.pi_session_path.clone())
+    }
+
+    /// The bridge-applied thinking level (pi `set_thinking_level`); `None` keeps pi's default.
+    pub fn thinking_level(&self) -> Option<String> {
+        self.runtime.lock().ok().and_then(|r| r.thinking.clone())
+    }
+
+    /// Records the thinking level applied for this session (also applied to a child when it
+    /// warms, so a cold restore keeps the choice).
+    pub fn set_thinking_level(&self, level: Option<String>) {
+        if let Ok(mut runtime) = self.runtime.lock() {
+            runtime.thinking = level;
+        }
+        if let Some(registry) = self.config_slot.lock().ok().and_then(|w| w.upgrade()) {
+            registry.persist();
+        }
+    }
+
+    /// Detaches the live child without touching the stored session path: used by native fork,
+    /// where the child now belongs to the fork and this session must respawn on its own file.
+    pub fn detach_child(&self) {
+        if let Ok(mut runtime) = self.runtime.lock() {
+            runtime.pi = None;
+        }
     }
 
     fn set_pi(&self, pi: PiRpc, pi_session_path: Option<PathBuf>) {
@@ -353,6 +384,29 @@ impl Session {
         for _ in 0..45 {
             if let Ok(state) = pi.request(serde_json::json!({ "type": "get_state" })).await
                 && state.success {
+                    // Reapply what the session had before it went cold: the bridge-applied
+                    // thinking level, and a rename that arrived while no child was running.
+                    let thinking = self.runtime.lock().ok().and_then(|rt| rt.thinking.clone());
+                    if let Some(level) = thinking {
+                        if let Ok(resp) = pi
+                            .request(serde_json::json!({ "type": "set_thinking_level", "level": level }))
+                            .await
+                            && !resp.success
+                        {
+                            eprintln!(
+                                "pi-bridge: session {} reapply thinking {level} failed: {:?}",
+                                self.meta.lock().map(|m| m.id.clone()).unwrap_or_default(),
+                                resp.error
+                            );
+                        }
+                    }
+                    let name = self.pending_name.lock().ok().and_then(|n| n.clone());
+                    if let Some(name) = name {
+                        let _ = pi.send_only(serde_json::json!({ "type": "set_session_name", "name": name }));
+                        if let Ok(mut slot) = self.pending_name.lock() {
+                            *slot = None;
+                        }
+                    }
                     return Ok(pi);
                 }
             tokio::time::sleep(std::time::Duration::from_secs(1)).await;
@@ -546,6 +600,9 @@ struct PersistedSession {
     /// Subagent virtual sessions keep their parent across restarts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     parent: Option<String>,
+    /// The bridge-applied thinking level (pi `set_thinking_level`); empty for pi's default.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    thinking: String,
 }
 
 impl Registry {
@@ -644,6 +701,7 @@ impl Registry {
                     pi_path: s.pi_session_path().map(|p| p.display().to_string()).unwrap_or_default(),
                     model_provider: meta.model.as_ref().map(|m| m.0.clone()).unwrap_or_default(),
                     model_id: meta.model.as_ref().map(|m| m.1.clone()).unwrap_or_default(),
+                    thinking: s.thinking_level().unwrap_or_default(),
                     parent: meta.parent.clone(),
                 })
             })
@@ -680,6 +738,9 @@ impl Registry {
                 None,
                 (!row.pi_path.is_empty()).then(|| PathBuf::from(&row.pi_path)),
             ));
+            if !row.thinking.is_empty() {
+                session.set_thinking_level(Some(row.thinking.clone()));
+            }
             // The persisted mirror is authoritative (stable ids, shell notes, full history);
             // the pi-file rebuild is the fallback for sessions that predate it.
             let mirror_restored = std::fs::read_to_string(self.mirror_file(&row.id))
@@ -962,6 +1023,26 @@ impl Registry {
             self.publish(sid, "session.inbox.cancelled", serde_json::json!({ "inboxID": item }));
         }
         removed.is_some()
+    }
+
+    /// Empties the parked queue (`/clear-queue`): every item leaves as `session.inbox.cancelled`.
+    /// Returns how many were parked. pi-side steering/follow-up entries are cleared by the
+    /// command handler via the RPC `clear_queue`.
+    pub fn clear_all_queued(self: &Arc<Self>, sid: &str) -> usize {
+        let Some(session) = self.session(sid) else { return 0 };
+        let drained: Vec<QueuedPrompt> = session
+            .inbox
+            .lock()
+            .map(|mut inbox| std::mem::take(&mut *inbox))
+            .unwrap_or_default();
+        let count = drained.len();
+        if count > 0 {
+            self.persist_inboxes();
+            for item in drained {
+                self.publish(sid, "session.inbox.cancelled", serde_json::json!({ "inboxID": item.id }));
+            }
+        }
+        count
     }
 
     /// Delivers the next parked prompt, if any: the inbox item leaves (`session.inbox.delivered`),
@@ -1475,6 +1556,46 @@ impl Registry {
         }
     }
 
+    /// Reconciles the session's cost against pi's own accounting (`get_session_stats`): pi's
+    /// total includes assistant steps, tool-reported usage, compaction and — since pi 1.8 —
+    /// usage extensions record via `pi.appendUsage()` (subagents), which step events alone miss.
+    fn refresh_cost(self: &Arc<Self>, sid: &str) {
+        let Some(session) = self.session(sid) else { return };
+        if session.meta.lock().map(|m| m.parent.is_some()).unwrap_or(false) {
+            return; // virtual children have no child to ask
+        }
+        let Some(pi) = session.pi() else { return };
+        let reg = self.clone();
+        let sid = sid.to_owned();
+        tokio::spawn(async move {
+            let Ok(resp) = pi.request(serde_json::json!({ "type": "get_session_stats" })).await else {
+                return;
+            };
+            if !resp.success {
+                return;
+            }
+            let Some(total) = resp.data.get("cost").and_then(|c| c.as_f64()) else {
+                return;
+            };
+            let changed = session
+                .cost
+                .lock()
+                .ok()
+                .map(|mut cost| {
+                    let changed = (*cost - total).abs() > 1e-9;
+                    *cost = total;
+                    changed
+                })
+                .unwrap_or(false);
+            if changed {
+                reg.hub.publish(
+                    "session.usage.updated",
+                    serde_json::json!({ "sessionID": sid, "cost": total }),
+                );
+            }
+        });
+    }
+
     fn on_agent_settled(self: &Arc<Self>, sid: &str, record: &serde_json::Value) {
         let aborted = record.get("aborted").and_then(|v| v.as_bool()).unwrap_or(false);
         let failed = self
@@ -1507,6 +1628,8 @@ impl Registry {
         }
         // Top-level `id` too (`event_line` copies it to `executionEventID` for dedup).
         self.hub.publish_with_id(ty, data, event_id);
+        // Snap the session cost to pi's own total (includes tool/compaction/appendUsage usage).
+        self.refresh_cost(sid);
     }
 
     /// pi `compaction_*` → opencode `session.compaction.*`（reducer: started 建 Running、
@@ -1614,6 +1737,10 @@ impl Registry {
                 }
 
                 self.hub.publish_with_id(ty, data, evt_id);
+                if !is_failed {
+                    // The summary call's own cost just landed in pi's stats; snap the total.
+                    self.refresh_cost(sid);
+                }
             }
             _ => {}
         }
@@ -2071,6 +2198,41 @@ impl Session {
             .insert(meta.id.clone(), session.clone());
         registry.persist();
         Ok((session, dest))
+    }
+
+    /// Adopts pi's own fork (`RPC fork` → `get_state.sessionFile`): the live child already
+    /// switched onto the new file, so the fork session takes it over (events wired, mirror
+    /// rebuilt), while this session keeps its cold path for the next `ensure_live`.
+    pub fn adopt_fork(
+        self: &Arc<Self>,
+        registry: &Arc<Registry>,
+        wanted_id: &str,
+        child: crate::pi_rpc::PiRpc,
+        new_path: PathBuf,
+    ) -> Result<Arc<Session>, String> {
+        let parent_meta = self.meta.lock().map(|m| m.clone()).map_err(|_| "meta poisoned")?;
+        let meta = SessionMeta {
+            id: wanted_id.to_owned(),
+            title: format!("{}（分支）", parent_meta.title),
+            directory: parent_meta.directory.clone(),
+            project_id: String::new(),
+            agent: parent_meta.agent.clone(),
+            created_ms: now_ms(),
+            model: parent_meta.model.clone(),
+            revert_point: None,
+            parent: None,
+        };
+        let session = Arc::new(Session::new(meta.clone(), self.config.clone(), Some(child.clone()), Some(new_path.clone())));
+        session.set_registry(Arc::downgrade(registry));
+        session.rebuild_mirror_from_pi_file(&new_path);
+        registry
+            .sessions
+            .lock()
+            .map_err(|_| "registry poisoned")?
+            .insert(meta.id.clone(), session.clone());
+        registry.persist();
+        registry.wire_events(&meta.id, &child);
+        Ok(session)
     }
 
     /// Rebuilds the transcript mirror from the pi session JSONL (`session-format.md`): entries

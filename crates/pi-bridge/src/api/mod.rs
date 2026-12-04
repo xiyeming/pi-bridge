@@ -4,6 +4,7 @@
 
 mod events;
 mod fs;
+mod mcp;
 mod permissions;
 mod automations;
 mod pty;
@@ -41,6 +42,8 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/vcs/branch", get(vcs::branches))
         .with_state(state.clone());
     let api = Router::new()
+        .route("/api/experimental/mcp/{name}/{verb}", post(crate::api::mcp::toggle))
+        .route("/api/mcp", get(crate::api::mcp::list))
         .route("/api/info", get(info))
         .route("/api/event", get(events::events))
         .route("/api/project", get(projects))
